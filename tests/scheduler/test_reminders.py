@@ -435,6 +435,20 @@ class TestScheduleTaskLimits:
         assert self.run(tool, tools="web_search").success
         assert scheduler.list_tasks()[0].tools == "web_search"
 
+    def test_a_past_time_is_refused(self, tool, scheduler):
+        result = tool.execute(
+            prompt="News", schedule_type="once", schedule_value="2020-01-01T07:30"
+        )
+        assert result.success is False
+        assert "past" in result.content
+        assert scheduler.list_tasks() == []
+
+    def test_the_reply_gives_the_local_time(self, tool):
+        result = tool.execute(
+            prompt="News", schedule_type="once", schedule_value="2099-06-15T17:00"
+        )
+        assert json.loads(result.content)["next_run"] == "Monday 2099-06-15 17:00"
+
     def test_tools_may_be_given_as_a_list(self, tool, scheduler):
         assert self.run(tool, tools=["web_search"]).success
         assert self.run(tool, tools=["shell_exec"]).success is False

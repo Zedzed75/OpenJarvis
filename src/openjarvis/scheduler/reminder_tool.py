@@ -136,13 +136,16 @@ class SetReminderTool(BaseTool):
                     "in_minutes": {
                         "type": "number",
                         "description": (
-                            "Minutes from now, for 'in 10 minutes' or 'in 2 hours'."
+                            "Minutes from now, for 'in 10 minutes' or 'in 2 hours'. "
+                            "Not for '15 minutes before' an event: subtract that "
+                            "from the event's time and give at."
                         ),
                     },
                     "at": {
                         "type": "string",
                         "description": (
-                            "The user's local time. HH:MM for the next time the "
+                            "The exact local time the user said, never earlier: "
+                            "'at 10' is 10:00. HH:MM for the next time the "
                             "clock shows it, 'today HH:MM', 'tomorrow HH:MM', or "
                             "a day name such as 'monday 17:00'. Do not work out the "
                             "date yourself. Only when the user names a date, use "

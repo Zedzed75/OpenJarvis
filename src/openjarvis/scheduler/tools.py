@@ -3,14 +3,23 @@
 from __future__ import annotations
 
 import json
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Any, Optional
 from zoneinfo import ZoneInfo
 
 from openjarvis.core.registry import ToolRegistry
 from openjarvis.core.types import ToolResult
 from openjarvis.prompt.time_context import resolve_timezone
+from openjarvis.scheduler.scheduler import TaskScheduler
 from openjarvis.tools._stubs import BaseTool, ToolSpec
+
+
+def _local_time(value: Optional[str], zone_name: Optional[str]) -> Optional[str]:
+    """Format a stored UTC time; the model would repeat it as local time."""
+    if not value:
+        return value
+    zone = ZoneInfo(zone_name) if zone_name else None
+    return f"{datetime.fromisoformat(value).astimezone(zone):%A %Y-%m-%d %H:%M}"
 
 
 @ToolRegistry.register("schedule_task")
@@ -39,7 +48,10 @@ class ScheduleTaskTool(BaseTool):
                 "properties": {
                     "prompt": {
                         "type": "string",
-                        "description": "The prompt/query to execute on schedule.",
+                        "description": (
+                            "What to do, as a plain sentence to the assistant, "
+                            "not a tool call."
+                        ),
                     },
                     "schedule_type": {
                         "type": "string",
@@ -51,8 +63,9 @@ class ScheduleTaskTool(BaseTool):
                     "schedule_value": {
                         "type": "string",
                         "description": (
-                            "Schedule value: cron expression, seconds for "
-                            "interval, or ISO datetime for once."
+                            "For cron, an expression in the user's local time: "
+                            "'30 7 * * *' is every day at 07:30. For interval, "
+                            "seconds. For once, a future local ISO datetime."
                         ),
                     },
                     "agent": {
@@ -112,6 +125,10 @@ class ScheduleTaskTool(BaseTool):
             return ToolResult(tool_name="schedule_task", content=refusal, success=False)
         try:
             zone_name, _ = resolve_timezone(self._timezone)
+            if schedule_type == "once":
+                due = TaskScheduler.once_in_utc(schedule_value, zone_name or "local")
+                if datetime.fromisoformat(due) <= datetime.now(timezone.utc):
+                    raise ValueError(f"{schedule_value} is in the past")
             task = self._scheduler.create_task(
                 prompt=prompt,
                 schedule_type=schedule_type,
@@ -125,7 +142,7 @@ class ScheduleTaskTool(BaseTool):
                 content=json.dumps(
                     {
                         "task_id": task.id,
-                        "next_run": task.next_run,
+                        "next_run": _local_time(task.next_run, zone_name),
                         "status": task.status,
                     }
                 ),
@@ -182,13 +199,9 @@ class ListScheduledTasksTool(BaseTool):
             tasks = self._scheduler.list_tasks(status=status)
             items = [t.to_dict() for t in tasks]
             zone_name, _ = resolve_timezone(self._timezone)
-            zone = ZoneInfo(zone_name) if zone_name else None
             for item in items:
-                # Stored in UTC, which the model would repeat as local time.
                 for key in ("next_run", "last_run"):
-                    if item[key]:
-                        local = datetime.fromisoformat(item[key]).astimezone(zone)
-                        item[key] = f"{local:%A %Y-%m-%d %H:%M}"
+                    item[key] = _local_time(item[key], zone_name)
             return ToolResult(
                 tool_name="list_scheduled_tasks",
                 content=json.dumps(items, default=str),

@@ -374,7 +374,7 @@ class TaskScheduler:
             # If already run, no more runs
             if task.last_run is not None:
                 return None
-            return self._once_in_utc(
+            return self.once_in_utc(
                 task.schedule_value, str((task.metadata or {}).get("timezone") or "")
             )
 
@@ -390,7 +390,7 @@ class TaskScheduler:
         return None
 
     @staticmethod
-    def _once_in_utc(value: str, timezone_name: str) -> str:
+    def once_in_utc(value: str, timezone_name: str) -> str:
         """Convert a one-time ISO datetime to UTC.
 
         The store finds due tasks by comparing text, which is only right when

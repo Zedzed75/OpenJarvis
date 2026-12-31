@@ -98,13 +98,13 @@ class TestWithScheduler:
             id="t123",
             prompt="hello",
             schedule_type="once",
-            schedule_value="2026-01-01T00:00:00",
-            next_run="2026-01-01T00:00:00",
+            schedule_value="2099-01-01T00:00:00",
+            next_run="2099-01-01T00:00:00",
         )
         tool = ScheduleTaskTool()
         tool._scheduler = mock_sched
         result = tool.execute(
-            prompt="hello", schedule_type="once", schedule_value="2026-01-01T00:00:00"
+            prompt="hello", schedule_type="once", schedule_value="2099-01-01T00:00:00"
         )
         assert result.success
         assert "t123" in result.content
