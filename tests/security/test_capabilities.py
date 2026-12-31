@@ -228,7 +228,7 @@ class TestCapabilityPolicy:
         registered: set[str] = set()
         for path in [
             *(root / "tools").rglob("*.py"),
-            root / "scheduler" / "tools.py",
+            *(root / "scheduler").rglob("*.py"),
         ]:
             tree = ast.parse(path.read_text(), filename=str(path))
             for node in ast.walk(tree):

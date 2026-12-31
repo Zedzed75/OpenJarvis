@@ -145,6 +145,28 @@ class SchedulerStore:
         ).fetchall()
         return [dict(r) for r in rows]
 
+    def runs_after(self, run_id: int, limit: int = 50) -> List[Dict[str, Any]]:
+        """Return runs newer than *run_id* with their prompt, oldest first."""
+        rows = self._conn.execute(
+            "SELECT l.id, l.task_id, l.finished_at, l.success, l.result, l.error, "
+            "t.prompt, t.metadata FROM task_run_logs l "
+            "JOIN scheduled_tasks t ON t.id = l.task_id "
+            "WHERE l.id > ? ORDER BY l.id LIMIT ?",
+            (run_id, limit),
+        ).fetchall()
+        runs = []
+        for row in rows:
+            run = self._row_to_dict(row)
+            run["reminder"] = bool(run.pop("metadata").get("reminder"))
+            run["success"] = bool(run["success"])
+            runs.append(run)
+        return runs
+
+    def latest_run_id(self) -> int:
+        """Return the id of the newest run, or 0 when there is none."""
+        row = self._conn.execute("SELECT MAX(id) FROM task_run_logs").fetchone()
+        return row[0] or 0
+
     # -- Lifecycle -----------------------------------------------------------
 
     def close(self) -> None:

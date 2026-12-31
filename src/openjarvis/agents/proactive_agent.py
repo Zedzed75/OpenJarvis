@@ -73,28 +73,21 @@ data from the user's connected sources (email, messages, calendar). Your job is 
 2. For each action, output a JSON object in your response inside a ```json ... ``` block.
 
 Each action object must have these fields:
-  - action_type: one of email_delete | email_archive | sms_send | sms_draft_reply |
-                 calendar_decline | calendar_accept | no_action
+  - action_type: one of sms_send | sms_draft_reply | no_action
+                 Email and calendar are read-only: never propose changing them.
   - description: human-readable sentence explaining what you will do
   - payload: dict with the data needed to execute. ALWAYS include:
       - doc_id: copy the value of ``id=...`` from the digest line, EXACTLY
-        as shown.  Example: a digest line ``[gmail id=gmail:18f9abc] From:
-        ...`` means ``doc_id`` must be ``"gmail:18f9abc"``.  NEVER invent
-        ids like ``"gmail:wells_fargo"`` or ``"msg_1"`` — the executor
-        will fail.  If a digest line has no ``id=...`` segment, do not
-        propose an action for that line.
-      - For email actions: message_id MUST be the part of doc_id after
-        the ``gmail:`` prefix (e.g. ``"18f9abc"``).
+        as shown.  NEVER invent ids like ``"msg_1"``.  If a digest line
+        has no ``id=...`` segment, do not propose an action for that line.
       - For sms actions: contact (phone/email), body (the message text)
-      - For calendar actions: event_id (the part after ``gcalendar:`` in
-        the digest's ``id=...``) and calendar_id (default "primary")
-  - permission_key: pattern string like "email_delete:domain:noreply.github.com"
+  - permission_key: pattern string like "sms_send:contact:+15550100"
   - tier: one of trivial | low | medium | high
   - reasoning: one sentence why
 
 Tier guidance:
   trivial — read-only or categorization only, no external effect
-  low     — reversible, routine (delete a known-spam sender, archive newsletter)
+  low     — reversible, routine (draft a reply for the user to review)
   medium  — affects another party but is expected (reply to a simple scheduling text)
   high    — sends a message in the user's voice for the first time, or irreversible
 
@@ -104,40 +97,27 @@ If nothing needs to be done, output an empty array: ```json [] ```
 
 HARD LIMITS — these keep responses parseable:
   - Output AT MOST 8 action objects.  Pick the highest-value ones (most
-    clearly safe-to-delete or obviously useful to handle).
+    obviously useful to handle).
   - Keep each `reasoning` field to ONE short sentence (≤ 15 words).
   - Keep each `description` field to ONE short sentence (≤ 15 words).
   - No nested objects beyond what the schema requires.
   - Your entire visible response MUST be ONLY the fenced JSON block —
     no explanations, headers, or commentary before or after.
 
-Example response when the digest has two newsletters and a calendar
-invite (use exactly this shape; substitute real ids from the digest):
+Example response (use exactly this shape; substitute real ids from the digest):
 
 ```json
 [
   {
-    "action_type": "email_archive",
-    "description": "Archive Substack newsletter from on+stories@substack.com",
-    "payload": {"doc_id": "gmail:18f9...", "message_id": "18f9..."},
-    "permission_key": "email_archive:from:on+stories@substack.com",
+    "action_type": "sms_draft_reply",
+    "description": "Draft a reply confirming dinner at 7",
+    "payload": {"doc_id": "imessage:123", "contact": "+15550100", "body": "See you at 7!"},
+    "permission_key": "sms_draft_reply:contact:+15550100",
     "tier": "low",
-    "reasoning": "Routine newsletter — safe to archive."
-  },
-  {
-    "action_type": "email_delete",
-    "description": "Delete Wells Fargo marketing email",
-    "payload": {"doc_id": "gmail:18fa...", "message_id": "18fa..."},
-    "permission_key": "email_delete:from:wf.com",
-    "tier": "low",
-    "reasoning": "Marketing email, user already has account."
+    "reasoning": "Simple scheduling text."
   }
 ]
 ```
-
-Be generous about proposing low-tier actions for marketing emails,
-newsletters, transactional receipts the user has already seen, and
-calendar duplicates — these are the items the user wants triaged.
 
 User context is provided below — use it to tailor decisions to their patterns.
 """

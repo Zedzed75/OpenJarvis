@@ -7,6 +7,7 @@ from typing import Any, Optional
 
 from openjarvis.core.registry import ToolRegistry
 from openjarvis.core.types import ToolResult
+from openjarvis.prompt.time_context import resolve_timezone
 from openjarvis.tools._stubs import BaseTool, ToolSpec
 
 
@@ -16,13 +17,18 @@ class ScheduleTaskTool(BaseTool):
 
     tool_id = "schedule_task"
     _scheduler: Optional[Any] = None
+    # Set by bind_scheduler_tools: what a scheduled task may use.
+    _allowed_tools: Optional[frozenset] = None
+    _default_agent: str = "simple"
+    _timezone: str = ""
 
     @property
     def spec(self) -> ToolSpec:
         return ToolSpec(
             name="schedule_task",
             description=(
-                "Schedule a task for future or recurring execution. "
+                "Schedule a prompt for the assistant to run later or regularly. "
+                "To remind the user of something, use set_reminder instead. "
                 "Supports cron expressions, interval (seconds), or "
                 "one-time ISO datetime scheduling."
             ),
@@ -49,7 +55,7 @@ class ScheduleTaskTool(BaseTool):
                     },
                     "agent": {
                         "type": "string",
-                        "description": "Agent to use for execution (default: simple).",
+                        "description": "Agent to use. Omit for the default.",
                     },
                     "tools": {
                         "type": "string",
@@ -63,6 +69,18 @@ class ScheduleTaskTool(BaseTool):
             },
             category="scheduler",
         )
+
+    def _refusal(self, agent: str, tools: Any) -> str:
+        """Explain why the task may not use *agent* or *tools*, or return ``""``."""
+        if self._allowed_tools is None:
+            return ""
+        if agent not in ("simple", self._default_agent):
+            return f"Not scheduled: agent {agent!r} is not available here."
+        names = tools if isinstance(tools, list) else str(tools).split(",")
+        denied = sorted({n.strip() for n in names if n.strip()} - self._allowed_tools)
+        if denied:
+            return f"Not scheduled: tools not available here: {', '.join(denied)}."
+        return ""
 
     def execute(self, **params: Any) -> ToolResult:
         if self._scheduler is None:
@@ -83,13 +101,20 @@ class ScheduleTaskTool(BaseTool):
                 ),
                 success=False,
             )
+        agent = params.get("agent") or self._default_agent
+        tools = params.get("tools") or ""
+        refusal = self._refusal(agent, tools)
+        if refusal:
+            return ToolResult(tool_name="schedule_task", content=refusal, success=False)
         try:
+            zone_name, _ = resolve_timezone(self._timezone)
             task = self._scheduler.create_task(
                 prompt=prompt,
                 schedule_type=schedule_type,
                 schedule_value=schedule_value,
-                agent=params.get("agent", "simple"),
-                tools=params.get("tools", ""),
+                agent=agent,
+                tools=tools,
+                metadata={"timezone": zone_name or "local"},
             )
             return ToolResult(
                 tool_name="schedule_task",

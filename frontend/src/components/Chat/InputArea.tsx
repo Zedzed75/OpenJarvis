@@ -13,6 +13,8 @@ import {
 } from '../../lib/chat-telemetry';
 import { MicButton } from './MicButton';
 import { useSpeech } from '../../hooks/useSpeech';
+import { dictationOutcome } from '../../lib/dictation';
+import { useTtsStore } from '../../lib/tts';
 import type {
   ChatMessage,
   MessageTelemetry,
@@ -84,6 +86,7 @@ export function InputArea() {
   const [input, setInput] = useState('');
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const abortRef = useRef<AbortController | null>(null);
+  const spokenRepliesOffered = useRef(false);
   const timerRef = useRef<ReturnType<typeof setInterval> | null>(null);
 
   const activeId = useAppStore((s) => s.activeId);
@@ -91,6 +94,10 @@ export function InputArea() {
   const streamState = useAppStore((s) => s.streamState);
   const messages = useAppStore((s) => s.messages);
   const speechEnabled = useAppStore((s) => s.settings.speechEnabled);
+  const spokenReplies = useAppStore(
+    (s) => s.settings.voiceOutputEnabled && s.settings.voiceAutoplay,
+  );
+  const updateSettings = useAppStore((s) => s.updateSettings);
   const maxTokens = useAppStore((s) => s.settings.maxTokens);
   const temperature = useAppStore((s) => s.settings.temperature);
   const createConversation = useAppStore((s) => s.createConversation);
@@ -141,21 +148,6 @@ export function InputArea() {
     }
   }, [speechError]);
 
-  const handleMicClick = useCallback(async () => {
-    if (speechState === 'recording') {
-      try {
-        const text = await stopRecording();
-        if (text) {
-          setInput((prev) => (prev ? prev + ' ' + text : text));
-        }
-      } catch {
-        // Error is captured in useSpeech
-      }
-    } else {
-      await startRecording();
-    }
-  }, [speechState, startRecording, stopRecording]);
-
   useEffect(() => {
     const el = textareaRef.current;
     if (!el) return;
@@ -172,8 +164,8 @@ export function InputArea() {
     resetStream();
   }, [resetStream]);
 
-  const sendMessage = useCallback(async () => {
-    const content = input.trim();
+  const sendMessage = useCallback(async (dictated?: string) => {
+    const content = (dictated ?? input).trim();
     if (!content || streamState.isStreaming) return;
     if (!selectedModel) {
       toast.error('Pick a model first (⌘K)');
@@ -546,6 +538,49 @@ export function InputArea() {
     maxTokens,
   ]);
 
+  const offerSpokenReplies = async () => {
+    if (spokenRepliesOffered.current) return;
+    await useTtsStore.getState().ensureHealth();
+    if (!useTtsStore.getState().available) return;
+    spokenRepliesOffered.current = true;
+    toast('Replies are not spoken. Turn that on?', {
+      duration: 15000,
+      action: {
+        label: 'Speak replies',
+        onClick: () => updateSettings({ voiceOutputEnabled: true, voiceAutoplay: true }),
+      },
+    });
+  };
+
+  const handleMicClick = async () => {
+    if (speechState !== 'recording') {
+      // Otherwise the microphone would pick up the reply being read aloud.
+      useTtsStore.getState().stop();
+      await startRecording();
+      return;
+    }
+    let heard: { text: string; microphone: string };
+    try {
+      heard = await stopRecording();
+    } catch {
+      return; // useSpeech already reports the error
+    }
+    const outcome = dictationOutcome(
+      textareaRef.current?.value ?? '',
+      heard.text,
+      heard.microphone,
+      spokenReplies,
+    );
+    if (outcome.kind === 'silent') {
+      toast.error(outcome.message, { duration: 10000 });
+      return;
+    }
+    // Shown even when sending, so the words survive if no model is selected.
+    setInput(outcome.text);
+    if (outcome.kind === 'send') await sendMessage(outcome.text);
+    else void offerSpokenReplies();
+  };
+
   const handleKeyDown = (e: React.KeyboardEvent) => {
     if (e.key === 'Enter' && !e.shiftKey) {
       e.preventDefault();
@@ -624,7 +659,7 @@ export function InputArea() {
               reason={micReason}
             />
             <button
-              onClick={sendMessage}
+              onClick={() => sendMessage()}
               disabled={streamState.isStreaming || !input.trim() || modelLoading || !selectedModel}
               title={selectedModel ? 'Send message' : 'Pick a model first (⌘K)'}
               className="p-2 rounded-xl transition-colors shrink-0 cursor-pointer disabled:opacity-30 disabled:cursor-default"

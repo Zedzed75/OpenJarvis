@@ -121,6 +121,9 @@ class FasterWhisperBackend(SpeechBackend):
 
                 def transcribe_file(model):
                     kwargs: dict = {}
+                    # Without VAD, Whisper invents words such as "You" for silence.
+                    if "vad_filter" in signature(model.transcribe).parameters:
+                        kwargs["vad_filter"] = True
                     if language:
                         kwargs["language"] = language
                     # Older Faster-Whisper releases lack this keyword.
@@ -128,9 +131,7 @@ class FasterWhisperBackend(SpeechBackend):
                         hotwords
                         and "hotwords" in signature(model.transcribe).parameters
                     ):
-                        # Hints can hallucinate words in noise; pair with VAD (#1301).
                         kwargs["hotwords"] = hotwords
-                        kwargs["vad_filter"] = True
                     segments_iter, info = model.transcribe(tmp.name, **kwargs)
                     # The iterator is lazy: CUDA errors can occur during iteration.
                     return list(segments_iter), info

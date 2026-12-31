@@ -74,6 +74,20 @@ def _now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
+def _is_reminder(task: ScheduledTask) -> bool:
+    return bool((task.metadata or {}).get("reminder"))
+
+
+def _result_text(raw: Any) -> str:
+    """Return the text of an ``ask()`` result, raising if it reports an error."""
+    if not isinstance(raw, dict):
+        return str(raw)
+    text = str(raw.get("content") or "")
+    if raw.get("error"):
+        raise RuntimeError(text or "Task failed")
+    return text
+
+
 class TaskScheduler:
     """Scheduler that polls for due tasks and executes them.
 
@@ -106,6 +120,26 @@ class TaskScheduler:
         self._lock = threading.Lock()
 
     # -- Public API ----------------------------------------------------------
+
+    def attach_system(self, system: Any) -> None:
+        """Set the system that runs prompts, once it has been built."""
+        self._system = system
+
+    def close(self) -> None:
+        """Stop polling and release the database."""
+        self.stop()
+        with self._lock:
+            self._store.close()
+
+    def runs_after(self, run_id: int, limit: int = 50) -> List[Dict[str, Any]]:
+        """Return finished runs newer than *run_id*, oldest first."""
+        with self._lock:
+            return self._store.runs_after(run_id, limit)
+
+    def latest_run_id(self) -> int:
+        """Return the id of the newest finished run, or 0."""
+        with self._lock:
+            return self._store.latest_run_id()
 
     def start(self) -> None:
         """Start the background polling daemon thread."""
@@ -192,15 +226,18 @@ class TaskScheduler:
         """Poll for due tasks and execute them until stopped."""
         while not self._stop_event.is_set():
             try:
-                now = _now_iso()
-                with self._lock:
-                    due = self._store.get_due_tasks(now)
-                for task_dict in due:
-                    task = ScheduledTask.from_dict(task_dict)
-                    self._execute_task(task)
+                self._poll_once()
             except Exception:
                 logger.exception("Scheduler poll error")
             self._stop_event.wait(timeout=self._poll_interval)
+
+    def _poll_once(self) -> None:
+        """Run every due task, reminders first: they are instant, prompts are not."""
+        with self._lock:
+            due = self._store.get_due_tasks(_now_iso())
+        tasks = [ScheduledTask.from_dict(d) for d in due]
+        for task in sorted(tasks, key=lambda t: not _is_reminder(t)):
+            self._execute_task(task)
 
     def _execute_task(self, task: ScheduledTask) -> None:
         """Execute a single due task and log the result."""
@@ -218,7 +255,9 @@ class TaskScheduler:
         error_text = ""
 
         try:
-            if self._system is not None:
+            if _is_reminder(task):
+                result_text = task.prompt
+            elif self._system is not None:
                 raw_tools = (
                     task.tools
                     if isinstance(task.tools, list)
@@ -235,10 +274,7 @@ class TaskScheduler:
                 if meta.get("operator_id"):
                     ask_kwargs["system_prompt"] = meta.get("system_prompt", "")
                     ask_kwargs["operator_id"] = meta["operator_id"]
-                result_text = self._system.ask(
-                    task.prompt,
-                    **ask_kwargs,
-                )
+                result_text = _result_text(self._system.ask(task.prompt, **ask_kwargs))
             else:
                 result_text = f"[dry-run] Would execute: {task.prompt}"
             success = True
@@ -263,10 +299,11 @@ class TaskScheduler:
             d = self._store.get_task(task.id)
             if d is not None:
                 d["last_run"] = finished_at
-                next_run = self._compute_next_run(ScheduledTask.from_dict(d))
-                d["next_run"] = next_run
-                if next_run is None:
-                    d["status"] = "completed"
+                if d["status"] != "cancelled":
+                    next_run = self._compute_next_run(ScheduledTask.from_dict(d))
+                    d["next_run"] = next_run
+                    if next_run is None:
+                        d["status"] = "completed"
                 self._store.update_task(d)
 
         # Publish end event
@@ -292,8 +329,9 @@ class TaskScheduler:
             # If already run, no more runs
             if task.last_run is not None:
                 return None
-            # Otherwise the schedule_value is the target ISO datetime
-            return task.schedule_value
+            return self._once_in_utc(
+                task.schedule_value, str((task.metadata or {}).get("timezone") or "")
+            )
 
         if task.schedule_type == "interval":
             seconds = float(task.schedule_value)
@@ -307,6 +345,19 @@ class TaskScheduler:
         return None
 
     @staticmethod
+    def _once_in_utc(value: str, timezone_name: str) -> str:
+        """Convert a one-time ISO datetime to UTC.
+
+        The store finds due tasks by comparing text, which is only right when
+        every stored time has the same offset. A value without an offset is read
+        in *timezone_name*, or on the machine's clock when that is not set.
+        """
+        moment = datetime.fromisoformat(value)
+        if moment.tzinfo is None and timezone_name not in ("", "local"):
+            moment = moment.replace(tzinfo=ZoneInfo(timezone_name))
+        return moment.astimezone(timezone.utc).isoformat()
+
+    @staticmethod
     def _compute_next_cron(
         cron_expr: str,
         now: datetime,
@@ -314,7 +365,8 @@ class TaskScheduler:
     ) -> Optional[str]:
         """Compute the next run time from a cron expression.
 
-        Evaluate in the configured IANA timezone and persist the result in UTC.
+        Evaluate in the configured IANA timezone, or on the machine's clock for
+        ``"local"``, and persist the result in UTC.
         Missing cron support is fatal instead of silently changing semantics.
         """
         try:
@@ -326,6 +378,11 @@ class TaskScheduler:
 
         if now.tzinfo is None:
             now = now.replace(tzinfo=timezone.utc)
+        if timezone_name == "local":
+            # Naive wall-clock time, so the system applies its own DST rules.
+            wall_clock = now.astimezone().replace(tzinfo=None)
+            upcoming = croniter(cron_expr, wall_clock).get_next(datetime)
+            return upcoming.astimezone(timezone.utc).isoformat()
         local_now = now.astimezone(ZoneInfo(timezone_name)) if timezone_name else now
         next_local = croniter(cron_expr, local_now).get_next(datetime)
         if next_local.tzinfo is None:

@@ -46,7 +46,7 @@ export function useSpeech() {
     }
   }, []);
 
-  const stopRecording = useCallback(async (): Promise<string> => {
+  const stopRecording = useCallback(async (): Promise<{ text: string; microphone: string }> => {
     return new Promise((resolve, reject) => {
       const recorder = mediaRecorderRef.current;
       if (!recorder || recorder.state !== 'recording') {
@@ -56,6 +56,8 @@ export function useSpeech() {
 
       recorder.onstop = async () => {
         setState('transcribing');
+
+        const microphone = streamRef.current?.getAudioTracks()[0]?.label ?? '';
 
         // Stop all audio tracks
         streamRef.current?.getTracks().forEach((track) => track.stop());
@@ -67,7 +69,7 @@ export function useSpeech() {
         try {
           const result = await transcribeAudio(blob);
           setState('idle');
-          resolve(result.text);
+          resolve({ text: result.text, microphone });
         } catch (err) {
           setState('idle');
           const msg = err instanceof Error ? err.message : 'Transcription failed';

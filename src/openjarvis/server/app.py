@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import os
 import pathlib
@@ -172,6 +173,7 @@ def create_app(
     speech_backend=None,
     agent_manager=None,
     agent_scheduler=None,
+    task_scheduler=None,
     mcp_tools=None,
     mcp_clients=None,
     capability_policy=None,
@@ -299,6 +301,7 @@ def create_app(
     app.state.speech_backend = speech_backend
     app.state.agent_manager = agent_manager
     app.state.agent_scheduler = agent_scheduler
+    app.state.task_scheduler = task_scheduler
     # Security primitives for the managed-agent HTTP/SSE routes
     # (agent_manager_routes.py). Previously never passed here at all, so
     # every managed agent reached over the network ran with no RBAC gate,
@@ -346,6 +349,12 @@ def create_app(
                 if remaining <= 0:
                     break
                 thread.join(timeout=remaining)
+
+        if task_scheduler is not None:
+            try:
+                await asyncio.to_thread(task_scheduler.stop)
+            except Exception:
+                logger.debug("Task scheduler shutdown failed", exc_info=True)
 
         scheduler = getattr(app.state, "agent_scheduler", None)
         scheduler_wait = None
