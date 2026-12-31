@@ -1,3 +1,4 @@
+import { isMicrophoneOpen } from '../../hooks/useSpeech';
 import { useRef, useEffect, useState, useCallback } from 'react';
 import { useNavigate } from 'react-router';
 import { MessageBubble } from './MessageBubble';
@@ -78,6 +79,8 @@ export function ChatArea() {
       if (!app.settings.voiceOutputEnabled || !app.settings.voiceAutoplay) return;
       if (currentLast?.id !== completedMessageId || currentTts.available !== true) return;
       if (currentTts.autoSpokenId === completedMessageId) return;
+      // The microphone would hear the reply and send it as the user's words.
+      if (isMicrophoneOpen()) return;
 
       const text = stripThinkTags(currentLast.content);
       if (!text) return;

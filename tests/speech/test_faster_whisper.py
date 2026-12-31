@@ -192,6 +192,22 @@ def _mock_model():
     return model
 
 
+def test_faster_whisper_filters_silence():
+    """A silent recording must not come back as an invented word."""
+    model = _mock_model()
+    response = model.transcribe.return_value
+    calls = []
+
+    def transcribe(path, *, vad_filter=False):
+        calls.append(vad_filter)
+        return response
+
+    model.transcribe = transcribe
+    with patch("openjarvis.speech.faster_whisper.WhisperModel", return_value=model):
+        FasterWhisperBackend(model_size="base", device="cpu").transcribe(b"audio")
+    assert calls == [True]
+
+
 def test_faster_whisper_hotwords_enable_vad_filter():
     """A vocabulary hint is forwarded, always together with the VAD filter.
 

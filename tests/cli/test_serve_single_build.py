@@ -102,6 +102,7 @@ def _run_serve(
     set_system_spy,
     security_primitives=None,
     channel_backend=None,
+    configure=lambda config: None,
 ):
     """Invoke ``jarvis serve`` with all heavy/blocking pieces stubbed out.
 
@@ -134,6 +135,7 @@ def _run_serve(
     config.server.port = 8123
     # Resolve a model without contacting a real engine / discovery.
     config.intelligence.default_model = "test-model"
+    configure(config)
 
     engine = _fake_engine()
     # Keep this wiring test independent of the optional native memory runtime.
@@ -305,3 +307,44 @@ def test_channel_system_receives_remote_security_primitives(tmp_path, monkeypatc
     assert system.capability_policy is policy
     assert system.rate_limiter is limiter
     assert system.audit_logger is audit
+
+
+def test_serve_runs_the_reminder_scheduler(tmp_path, monkeypatch):
+    """A reminder set in chat must reach a started scheduler and the web API."""
+    import openjarvis.scheduler.reminder_tool as reminder_tool
+    import openjarvis.scheduler.tools as scheduler_tools
+    from openjarvis.core.registry import ToolRegistry
+
+    if not ToolRegistry.contains("set_reminder"):
+        _repopulate_registries()
+        importlib.reload(reminder_tool)
+        importlib.reload(scheduler_tools)
+
+    def configure(config):
+        config.scheduler.enabled = True
+        config.scheduler.db_path = str(tmp_path / "scheduler.db")
+        config.server.agent = "orchestrator"
+        config.tools.enabled = ["think", "set_reminder", "schedule_task"]
+
+    create_app = MagicMock(return_value=MagicMock())
+    with patch("openjarvis.server.app.create_app", create_app):
+        result = _run_serve(
+            tmp_path,
+            monkeypatch,
+            build_spy=MagicMock(),
+            set_system_spy=MagicMock(),
+            configure=configure,
+        )
+
+    assert result.exit_code == 0, result.output
+    scheduler = create_app.call_args.kwargs["task_scheduler"]
+    try:
+        assert scheduler._thread.is_alive()
+        assert scheduler._reminder_thread.is_alive()
+        # Scheduled prompts must not be able to schedule more prompts.
+        assert [t.spec.name for t in scheduler._system.tools] == ["think"]
+        agent = create_app.call_args.kwargs["agent"]
+        served = {tool.spec.name: tool for tool in agent._tools}
+        assert served["set_reminder"]._scheduler is scheduler
+    finally:
+        scheduler.close()

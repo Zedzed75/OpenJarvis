@@ -27,6 +27,16 @@ from openjarvis.intelligence import (
 logger = logging.getLogger(__name__)
 
 _DEFAULT_TOOLS = frozenset({"think", "calculator", "web_search"})
+_SCHEDULING_TOOLS = frozenset(
+    {
+        "set_reminder",
+        "schedule_task",
+        "list_scheduled_tasks",
+        "pause_scheduled_task",
+        "resume_scheduled_task",
+        "cancel_scheduled_task",
+    }
+)
 
 
 def _resolve_server_cors_origins(configured: object) -> list[str]:
@@ -92,14 +102,22 @@ def _build_serve_tools(
     memory_backend: object = None,
     channel_backend: object = None,
     managed_mcp_tools: list | None = None,
+    task_scheduler: object = None,
+    agent_name: str = "",
 ) -> list:
     """Instantiate configured tools for ``jarvis serve`` and wire dependencies."""
+    import openjarvis.scheduler.reminder_tool
+    import openjarvis.scheduler.tools
     import openjarvis.tools  # noqa: F401  # trigger registration
     from openjarvis.core.registry import ToolRegistry
     from openjarvis.tools._paths import file_tool_kwargs
     from openjarvis.tools._stubs import BaseTool
 
     allowed, tools_configured = _resolve_allowed_tools(config)
+    if task_scheduler is None:
+        # Offering a scheduling tool that cannot work invites the model to
+        # claim that it set a reminder.
+        allowed = allowed - _SCHEDULING_TOOLS
 
     tools = []
     for name in ToolRegistry.keys():
@@ -128,6 +146,16 @@ def _build_serve_tools(
             if t.spec.name not in existing:
                 tools.append(t)
                 existing.add(t.spec.name)
+
+    if task_scheduler is not None:
+        from openjarvis.scheduler.runtime import bind_scheduler_tools
+
+        bind_scheduler_tools(
+            tools,
+            task_scheduler,
+            timezone_name=config.system_prompt.timezone,
+            agent_name=agent_name,
+        )
 
     return tools
 
@@ -395,6 +423,15 @@ def serve(
     except Exception as exc:
         logger.debug("Memory backend init failed: %s", exc)
 
+    # Built before the tools, which need it; started once the server is assembled.
+    from openjarvis.scheduler.runtime import build_task_scheduler
+
+    task_scheduler = None
+    try:
+        task_scheduler = build_task_scheduler(config, bus)
+    except Exception as exc:
+        console.print(f"[yellow]Reminders are off: {exc}[/yellow]")
+
     # Resolve agent
     agent = None
     agent_key = agent_name or config.server.agent
@@ -436,6 +473,8 @@ def serve(
                         model_name=model_name,
                         memory_backend=memory_backend,
                         managed_mcp_tools=managed_mcp_tools,
+                        task_scheduler=task_scheduler,
+                        agent_name=agent_key,
                     )
 
                     if tools:
@@ -547,6 +586,8 @@ def serve(
                             memory_backend=memory_backend,
                             channel_backend=channel_bridge,
                             managed_mcp_tools=managed_mcp_tools,
+                            task_scheduler=task_scheduler,
+                            agent_name=channel_agent,
                         )
             except Exception as exc:
                 logger.warning("Channel tools failed to load: %s", exc)
@@ -715,6 +756,33 @@ def serve(
         except Exception as exc:
             logger.debug("Agent scheduler init failed: %s", exc)
 
+    if task_scheduler is not None:
+        from openjarvis.system import JarvisSystem
+
+        task_scheduler.attach_system(
+            JarvisSystem(
+                config=config,
+                bus=bus,
+                engine=engine,
+                engine_key=engine_name,
+                model=model_name,
+                agent_name=agent_key or "",
+                # A scheduled task must not be able to schedule more tasks.
+                tools=[
+                    tool
+                    for tool in resolved_tools
+                    if tool.spec.name not in _SCHEDULING_TOOLS
+                ],
+                mcp_tools=managed_mcp_tools,
+                memory_backend=memory_backend,
+                capability_policy=sec.capability_policy,
+                audit_logger=sec.audit_logger,
+                rate_limiter=sec.rate_limiter,
+            )
+        )
+        task_scheduler.start()
+        console.print("  Reminders: [cyan]active[/cyan]")
+
     # --- Channel Gateway: API key, sessions, ChannelBridge ---
     import os as _os
 
@@ -792,6 +860,7 @@ def serve(
         speech_backend=speech_backend,
         agent_manager=agent_manager,
         agent_scheduler=agent_scheduler,
+        task_scheduler=task_scheduler,
         mcp_tools=managed_mcp_tools,
         mcp_clients=mcp_clients,
         capability_policy=sec.capability_policy,

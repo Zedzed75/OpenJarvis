@@ -132,7 +132,9 @@ def test_active_config_controls_tools_instead_of_ambient_config(
     elif entry_point == "orchestrator":
         from openjarvis.system.orchestrator import QueryOrchestrator
 
-        system = SimpleNamespace(config=cfg, memory_backend=None, engine=None, model="")
+        system = SimpleNamespace(
+            config=cfg, memory_backend=None, engine=None, model="", tools=[]
+        )
         tools = QueryOrchestrator(system)._build_tools(["file_read", "file_write"])
     else:
         from openjarvis.mcp.server import MCPServer
@@ -174,7 +176,9 @@ def test_invalid_active_policy_cannot_fall_back_to_valid_ambient_config(
     else:
         from openjarvis.system.orchestrator import QueryOrchestrator
 
-        system = SimpleNamespace(config=cfg, memory_backend=None, engine=None, model="")
+        system = SimpleNamespace(
+            config=cfg, memory_backend=None, engine=None, model="", tools=[]
+        )
         assert QueryOrchestrator(system)._build_tools(["file_read", "file_write"]) == []
 
 

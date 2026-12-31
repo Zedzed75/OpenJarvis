@@ -14,6 +14,7 @@ import httpx
 
 from openjarvis.connectors._stubs import BaseConnector, Document, SyncStatus
 from openjarvis.connectors.google_auth import call_with_refresh
+from openjarvis.connectors.google_readonly import refuse_google_write
 from openjarvis.connectors.oauth import (
     GOOGLE_ALL_SCOPES,
     build_google_auth_url,
@@ -37,48 +38,6 @@ _DEFAULT_CREDENTIALS_PATH = str(DEFAULT_CONFIG_DIR / "connectors" / "gcalendar.j
 # ---------------------------------------------------------------------------
 # Module-level API functions (easy to patch in tests)
 # ---------------------------------------------------------------------------
-
-
-def _gcal_api_user_email(token: str) -> str:
-    """Return the authenticated user's email via the Google userinfo endpoint."""
-    try:
-        resp = httpx.get(
-            "https://www.googleapis.com/oauth2/v2/userinfo",
-            headers={"Authorization": f"Bearer {token}"},
-            timeout=10.0,
-        )
-        resp.raise_for_status()
-        return resp.json().get("email", "")
-    except Exception:
-        return ""
-
-
-def _gcal_api_event_get(token: str, calendar_id: str, event_id: str) -> Dict[str, Any]:
-    """Fetch a single calendar event resource."""
-    resp = httpx.get(
-        f"{_GCAL_API_BASE}/calendars/{calendar_id}/events/{event_id}",
-        headers={"Authorization": f"Bearer {token}"},
-        timeout=30.0,
-    )
-    resp.raise_for_status()
-    return resp.json()
-
-
-def _gcal_api_event_patch(
-    token: str,
-    calendar_id: str,
-    event_id: str,
-    body: Dict[str, Any],
-) -> Dict[str, Any]:
-    """Patch a calendar event with a partial update body."""
-    resp = httpx.patch(
-        f"{_GCAL_API_BASE}/calendars/{calendar_id}/events/{event_id}",
-        headers={"Authorization": f"Bearer {token}"},
-        json=body,
-        timeout=30.0,
-    )
-    resp.raise_for_status()
-    return resp.json()
 
 
 def _gcal_api_calendars_list(token: str) -> Dict[str, Any]:
@@ -440,38 +399,12 @@ class GCalendarConnector(BaseConnector):
         return token
 
     def accept_event(self, event_id: str, calendar_id: str = "primary") -> None:
-        """Accept a calendar invite by setting responseStatus to 'accepted'."""
-        token = self._get_token()
-        user_email = _gcal_api_user_email(token)
-        event = _gcal_api_event_get(token, calendar_id, event_id)
-        attendees = event.get("attendees", [])
-        updated = []
-        found = False
-        for att in attendees:
-            if att.get("self") or (user_email and att.get("email") == user_email):
-                att = {**att, "responseStatus": "accepted"}
-                found = True
-            updated.append(att)
-        if not found and user_email:
-            updated.append({"email": user_email, "responseStatus": "accepted"})
-        _gcal_api_event_patch(token, calendar_id, event_id, {"attendees": updated})
+        """Always refuse: answering an invite changes the calendar."""
+        refuse_google_write("accept a calendar event")
 
     def decline_event(self, event_id: str, calendar_id: str = "primary") -> None:
-        """Decline a calendar invite by setting responseStatus to 'declined'."""
-        token = self._get_token()
-        user_email = _gcal_api_user_email(token)
-        event = _gcal_api_event_get(token, calendar_id, event_id)
-        attendees = event.get("attendees", [])
-        updated = []
-        found = False
-        for att in attendees:
-            if att.get("self") or (user_email and att.get("email") == user_email):
-                att = {**att, "responseStatus": "declined"}
-                found = True
-            updated.append(att)
-        if not found and user_email:
-            updated.append({"email": user_email, "responseStatus": "declined"})
-        _gcal_api_event_patch(token, calendar_id, event_id, {"attendees": updated})
+        """Always refuse: answering an invite changes the calendar."""
+        refuse_google_write("decline a calendar event")
 
     def sync_status(self) -> SyncStatus:
         """Return sync progress from the most recent :meth:`sync` call."""

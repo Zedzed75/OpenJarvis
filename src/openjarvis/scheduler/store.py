@@ -110,6 +110,38 @@ class SchedulerStore:
         ).fetchall()
         return [self._row_to_dict(r) for r in rows]
 
+    def claim_run(
+        self,
+        task_id: str,
+        next_run: Optional[str],
+        following: Optional[str],
+        delivered: Optional[Dict[str, str]] = None,
+    ) -> bool:
+        """Move a due task on to *following*, or complete it when that is ``None``.
+
+        Returns ``False`` if the task is no longer active and due at *next_run*.
+        *delivered* (``result`` and ``at``) also logs a successful run in the same
+        transaction, so a reminder cannot be marked as done without being shown.
+        """
+        with self._conn:
+            cursor = self._conn.execute(
+                "UPDATE scheduled_tasks SET next_run = ?, status = ? "
+                "WHERE id = ? AND status = 'active' AND next_run = ?",
+                (following, "active" if following else "completed", task_id, next_run),
+            )
+            if cursor.rowcount != 1:
+                return False
+            if delivered is not None:
+                at = delivered["at"]
+                self._conn.execute(
+                    "UPDATE scheduled_tasks SET last_run = ? WHERE id = ?",
+                    (at, task_id),
+                )
+                self._conn.execute(
+                    _INSERT_LOG, (task_id, at, at, 1, delivered["result"], "")
+                )
+        return True
+
     def update_task(self, task: Dict[str, Any]) -> None:
         """Update an existing task (same as save_task — uses INSERT OR REPLACE)."""
         self.save_task(task)
@@ -144,6 +176,28 @@ class SchedulerStore:
             (task_id, limit),
         ).fetchall()
         return [dict(r) for r in rows]
+
+    def runs_after(self, run_id: int, limit: int = 50) -> List[Dict[str, Any]]:
+        """Return runs newer than *run_id* with their prompt, oldest first."""
+        rows = self._conn.execute(
+            "SELECT l.id, l.task_id, l.finished_at, l.success, l.result, l.error, "
+            "t.prompt, t.metadata FROM task_run_logs l "
+            "JOIN scheduled_tasks t ON t.id = l.task_id "
+            "WHERE l.id > ? ORDER BY l.id LIMIT ?",
+            (run_id, limit),
+        ).fetchall()
+        runs = []
+        for row in rows:
+            run = self._row_to_dict(row)
+            run["reminder"] = bool(run.pop("metadata").get("reminder"))
+            run["success"] = bool(run["success"])
+            runs.append(run)
+        return runs
+
+    def latest_run_id(self) -> int:
+        """Return the id of the newest run, or 0 when there is none."""
+        row = self._conn.execute("SELECT MAX(id) FROM task_run_logs").fetchone()
+        return row[0] or 0
 
     # -- Lifecycle -----------------------------------------------------------
 

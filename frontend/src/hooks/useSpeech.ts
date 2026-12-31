@@ -3,6 +3,10 @@ import { transcribeAudio, fetchSpeechHealth } from '../lib/api';
 
 export type SpeechState = 'idle' | 'recording' | 'transcribing';
 
+let microphoneOpen = false;
+
+export const isMicrophoneOpen = () => microphoneOpen;
+
 export function useSpeech() {
   const [state, setState] = useState<SpeechState>('idle');
   const [error, setError] = useState<string | null>(null);
@@ -10,6 +14,24 @@ export function useSpeech() {
   const mediaRecorderRef = useRef<MediaRecorder | null>(null);
   const chunksRef = useRef<Blob[]>([]);
   const streamRef = useRef<MediaStream | null>(null);
+  const microphoneRef = useRef('');
+  const startingRef = useRef(false);
+  const mountedRef = useRef(true);
+
+  const closeMicrophone = useCallback(() => {
+    streamRef.current?.getTracks().forEach((track) => track.stop());
+    streamRef.current = null;
+    microphoneOpen = false;
+  }, []);
+
+  // Leaving the chat page must not leave the microphone recording.
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      closeMicrophone();
+    };
+  }, [closeMicrophone]);
 
   // Check if speech backend is available on mount
   useEffect(() => {
@@ -19,6 +41,7 @@ export function useSpeech() {
   }, []);
 
   const startRecording = useCallback(async (): Promise<void> => {
+    if (startingRef.current) return;
     setError(null);
 
     if (!navigator.mediaDevices?.getUserMedia) {
@@ -26,9 +49,16 @@ export function useSpeech() {
       return;
     }
 
+    startingRef.current = true;
     try {
       const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
       streamRef.current = stream;
+      if (!mountedRef.current) {
+        closeMicrophone();
+        return;
+      }
+      microphoneOpen = true;
+      microphoneRef.current = stream.getAudioTracks()[0]?.label ?? '';
 
       const recorder = new MediaRecorder(stream);
       chunksRef.current = [];
@@ -37,37 +67,48 @@ export function useSpeech() {
         if (e.data.size > 0) chunksRef.current.push(e.data);
       };
 
+      // Runs when the microphone is unplugged. What was said is kept, and the
+      // next click transcribes it.
+      recorder.onstop = closeMicrophone;
+
       recorder.start();
       mediaRecorderRef.current = recorder;
       setState('recording');
     } catch (err) {
+      closeMicrophone();
       setError('Microphone access denied');
       setState('idle');
+    } finally {
+      startingRef.current = false;
     }
-  }, []);
+  }, [closeMicrophone]);
 
-  const stopRecording = useCallback(async (): Promise<string> => {
+  const stopRecording = useCallback(async (): Promise<{ text: string; microphone: string }> => {
     return new Promise((resolve, reject) => {
       const recorder = mediaRecorderRef.current;
-      if (!recorder || recorder.state !== 'recording') {
+      if (!recorder) {
         reject(new Error('Not recording'));
         return;
       }
+      mediaRecorderRef.current = null;
 
-      recorder.onstop = async () => {
+      const finish = async () => {
         setState('transcribing');
-
-        // Stop all audio tracks
-        streamRef.current?.getTracks().forEach((track) => track.stop());
-        streamRef.current = null;
+        closeMicrophone();
+        const microphone = microphoneRef.current;
 
         const blob = new Blob(chunksRef.current, { type: recorder.mimeType || 'audio/webm' });
         chunksRef.current = [];
+        if (blob.size === 0) {
+          setState('idle');
+          resolve({ text: '', microphone });
+          return;
+        }
 
         try {
           const result = await transcribeAudio(blob);
           setState('idle');
-          resolve(result.text);
+          resolve({ text: result.text, microphone });
         } catch (err) {
           setState('idle');
           const msg = err instanceof Error ? err.message : 'Transcription failed';
@@ -76,9 +117,14 @@ export function useSpeech() {
         }
       };
 
-      recorder.stop();
+      if (recorder.state === 'inactive') {
+        void finish();
+      } else {
+        recorder.onstop = finish;
+        recorder.stop();
+      }
     });
-  }, []);
+  }, [closeMicrophone]);
 
   return {
     state,

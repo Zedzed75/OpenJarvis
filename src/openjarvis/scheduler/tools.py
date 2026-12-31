@@ -3,11 +3,23 @@
 from __future__ import annotations
 
 import json
+from datetime import datetime, timezone
 from typing import Any, Optional
+from zoneinfo import ZoneInfo
 
 from openjarvis.core.registry import ToolRegistry
 from openjarvis.core.types import ToolResult
+from openjarvis.prompt.time_context import resolve_timezone
+from openjarvis.scheduler.scheduler import TaskScheduler
 from openjarvis.tools._stubs import BaseTool, ToolSpec
+
+
+def _local_time(value: Optional[str], zone_name: Optional[str]) -> Optional[str]:
+    """Format a stored UTC time; the model would repeat it as local time."""
+    if not value:
+        return value
+    zone = ZoneInfo(zone_name) if zone_name else None
+    return f"{datetime.fromisoformat(value).astimezone(zone):%A %Y-%m-%d %H:%M}"
 
 
 @ToolRegistry.register("schedule_task")
@@ -16,13 +28,18 @@ class ScheduleTaskTool(BaseTool):
 
     tool_id = "schedule_task"
     _scheduler: Optional[Any] = None
+    # Set by bind_scheduler_tools: what a scheduled task may use.
+    _allowed_tools: Optional[frozenset] = None
+    _default_agent: str = "simple"
+    _timezone: str = ""
 
     @property
     def spec(self) -> ToolSpec:
         return ToolSpec(
             name="schedule_task",
             description=(
-                "Schedule a task for future or recurring execution. "
+                "Schedule a prompt for the assistant to run later or regularly. "
+                "To remind the user of something, use set_reminder instead. "
                 "Supports cron expressions, interval (seconds), or "
                 "one-time ISO datetime scheduling."
             ),
@@ -31,7 +48,10 @@ class ScheduleTaskTool(BaseTool):
                 "properties": {
                     "prompt": {
                         "type": "string",
-                        "description": "The prompt/query to execute on schedule.",
+                        "description": (
+                            "What to do, as a plain sentence to the assistant, "
+                            "not a tool call."
+                        ),
                     },
                     "schedule_type": {
                         "type": "string",
@@ -43,13 +63,14 @@ class ScheduleTaskTool(BaseTool):
                     "schedule_value": {
                         "type": "string",
                         "description": (
-                            "Schedule value: cron expression, seconds for "
-                            "interval, or ISO datetime for once."
+                            "For cron, an expression in the user's local time: "
+                            "'30 7 * * *' is every day at 07:30. For interval, "
+                            "seconds. For once, a future local ISO datetime."
                         ),
                     },
                     "agent": {
                         "type": "string",
-                        "description": "Agent to use for execution (default: simple).",
+                        "description": "Agent to use. Omit for the default.",
                     },
                     "tools": {
                         "type": "string",
@@ -63,6 +84,18 @@ class ScheduleTaskTool(BaseTool):
             },
             category="scheduler",
         )
+
+    def _refusal(self, agent: str, tools: str) -> str:
+        """Explain why the task may not use *agent* or *tools*, or return ``""``."""
+        if self._allowed_tools is None:
+            return ""
+        if agent not in ("simple", self._default_agent):
+            return f"Not scheduled: agent {agent!r} is not available here."
+        names = {name.strip() for name in tools.split(",") if name.strip()}
+        denied = sorted(names - self._allowed_tools)
+        if denied:
+            return f"Not scheduled: tools not available here: {', '.join(denied)}."
+        return ""
 
     def execute(self, **params: Any) -> ToolResult:
         if self._scheduler is None:
@@ -83,20 +116,33 @@ class ScheduleTaskTool(BaseTool):
                 ),
                 success=False,
             )
+        agent = params.get("agent") or self._default_agent
+        tools = params.get("tools") or ""
+        if isinstance(tools, list):
+            tools = ",".join(map(str, tools))
+        refusal = self._refusal(agent, tools)
+        if refusal:
+            return ToolResult(tool_name="schedule_task", content=refusal, success=False)
         try:
+            zone_name, _ = resolve_timezone(self._timezone)
+            if schedule_type == "once":
+                due = TaskScheduler.once_in_utc(schedule_value, zone_name or "local")
+                if datetime.fromisoformat(due) <= datetime.now(timezone.utc):
+                    raise ValueError(f"{schedule_value} is in the past")
             task = self._scheduler.create_task(
                 prompt=prompt,
                 schedule_type=schedule_type,
                 schedule_value=schedule_value,
-                agent=params.get("agent", "simple"),
-                tools=params.get("tools", ""),
+                agent=agent,
+                tools=tools,
+                metadata={"timezone": zone_name or "local"},
             )
             return ToolResult(
                 tool_name="schedule_task",
                 content=json.dumps(
                     {
                         "task_id": task.id,
-                        "next_run": task.next_run,
+                        "next_run": _local_time(task.next_run, zone_name),
                         "status": task.status,
                     }
                 ),
@@ -116,12 +162,16 @@ class ListScheduledTasksTool(BaseTool):
 
     tool_id = "list_scheduled_tasks"
     _scheduler: Optional[Any] = None
+    _timezone: str = ""
 
     @property
     def spec(self) -> ToolSpec:
         return ToolSpec(
             name="list_scheduled_tasks",
-            description="List all scheduled tasks, optionally filtered by status.",
+            description=(
+                "List reminders and scheduled tasks, with next_run in local time. "
+                "Use status 'active' for the ones still to come."
+            ),
             parameters={
                 "type": "object",
                 "properties": {
@@ -148,6 +198,10 @@ class ListScheduledTasksTool(BaseTool):
             status = params.get("status")
             tasks = self._scheduler.list_tasks(status=status)
             items = [t.to_dict() for t in tasks]
+            zone_name, _ = resolve_timezone(self._timezone)
+            for item in items:
+                for key in ("next_run", "last_run"):
+                    item[key] = _local_time(item[key], zone_name)
             return ToolResult(
                 tool_name="list_scheduled_tasks",
                 content=json.dumps(items, default=str),

@@ -341,7 +341,7 @@ class TestLifecycle:
         scheduler.stop()
 
     def test_poll_loop_finds_due_tasks(self, store):
-        sched = TaskScheduler(store, poll_interval=1)
+        sched = TaskScheduler(store, MagicMock(), poll_interval=1)
         # Create a task that is already due
         task = sched.create_task("immediate", "once", "2020-01-01T00:00:00+00:00")
         # Manually set next_run to the past

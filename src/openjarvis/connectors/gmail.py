@@ -26,12 +26,12 @@ from openjarvis.connectors.google_auth import (
 from openjarvis.connectors.google_auth import (
     call_with_refresh as _call_with_refresh,
 )
+from openjarvis.connectors.google_readonly import refuse_google_write
 from openjarvis.connectors.oauth import (
     GOOGLE_ALL_SCOPES,
     build_google_auth_url,
     delete_tokens,
     load_tokens,
-    refresh_google_token,
     resolve_google_credentials,
     save_tokens,
 )
@@ -233,38 +233,6 @@ def _gmail_api_list_messages(
     resp = _gmail_get(f"{_GMAIL_API_BASE}/messages", token, params)
     _raise_for_gmail_status(resp)
     return resp.json()
-
-
-def _gmail_api_trash_message(token: str, msg_id: str) -> None:
-    """Move a Gmail message to Trash via the ``messages.trash`` endpoint."""
-    resp = httpx.post(
-        f"{_GMAIL_API_BASE}/messages/{msg_id}/trash",
-        headers={"Authorization": f"Bearer {token}"},
-        timeout=30.0,
-    )
-    resp.raise_for_status()
-
-
-def _gmail_api_modify_message(
-    token: str,
-    msg_id: str,
-    *,
-    add_labels: Optional[List[str]] = None,
-    remove_labels: Optional[List[str]] = None,
-) -> None:
-    """Modify labels on a Gmail message via the ``messages.modify`` endpoint."""
-    body: Dict[str, Any] = {}
-    if add_labels:
-        body["addLabelIds"] = add_labels
-    if remove_labels:
-        body["removeLabelIds"] = remove_labels
-    resp = httpx.post(
-        f"{_GMAIL_API_BASE}/messages/{msg_id}/modify",
-        headers={"Authorization": f"Bearer {token}"},
-        json=body,
-        timeout=30.0,
-    )
-    resp.raise_for_status()
 
 
 def _gmail_api_get_message(token: str, msg_id: str) -> Dict[str, Any]:
@@ -658,53 +626,13 @@ class GmailConnector(BaseConnector):
         self._items_synced = synced
         self._last_sync = datetime.now()
 
-    def _current_token(self) -> str:
-        """Return the cached access token (may be expired)."""
-        tokens = load_tokens(self._credentials_path)
-        if not tokens:
-            raise RuntimeError("Gmail not authenticated")
-        return tokens.get("token") or tokens.get("access_token") or ""
-
-    def _refresh_token(self) -> str:
-        """Refresh the access token using the stored refresh token.
-
-        Raises ``RuntimeError`` if refresh fails (typically because the
-        refresh token has been revoked — user must re-authorise).
-        """
-        new = refresh_google_token(self._credentials_path)
-        if not new:
-            raise RuntimeError(
-                "Gmail token refresh failed — re-run `jarvis connect gmail`"
-            )
-        return new
-
-    def _call_with_refresh(self, fn: Any, *args: Any, **kwargs: Any) -> Any:
-        """Invoke a ``_gmail_api_*`` function with auto-refresh on 401.
-
-        Tries with the cached token first.  If the call raises an
-        ``httpx.HTTPStatusError`` with a 401, refresh the access token
-        once and retry.  Any other failure propagates unchanged.
-        """
-        import httpx
-
-        token = self._current_token()
-        try:
-            return fn(token, *args, **kwargs)
-        except httpx.HTTPStatusError as exc:
-            if exc.response.status_code != 401:
-                raise
-            token = self._refresh_token()
-            return fn(token, *args, **kwargs)
-
     def delete_message(self, msg_id: str) -> None:
-        """Move a message to Trash (recoverable for 30 days)."""
-        self._call_with_refresh(_gmail_api_trash_message, msg_id)
+        """Always refuse: moving a message to Trash changes the mailbox."""
+        refuse_google_write("delete an email")
 
     def archive_message(self, msg_id: str) -> None:
-        """Archive a message by removing the INBOX label."""
-        self._call_with_refresh(
-            _gmail_api_modify_message, msg_id, remove_labels=["INBOX"]
-        )
+        """Always refuse: removing the INBOX label changes the mailbox."""
+        refuse_google_write("archive an email")
 
     def sync_status(self) -> SyncStatus:
         """Return sync progress from the most recent :meth:`sync` call."""

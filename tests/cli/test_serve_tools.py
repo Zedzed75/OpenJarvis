@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from types import SimpleNamespace
+
 import pytest
 
 from openjarvis.cli.serve import _resolve_allowed_tools, _resolve_server_cors_origins
@@ -281,3 +283,53 @@ def test_serve_injects_memory_and_channel_backends_into_resolved_tools(
     for name in ("memory_store", "memory_search", "retrieval"):
         assert channel_tools[name]._backend is memory_backend
     assert channel_tools["channel_send"]._channel is channel_backend
+
+
+def _serve_config(enabled_tools):
+    import importlib
+
+    import openjarvis.scheduler.reminder_tool as reminder_tool
+    import openjarvis.scheduler.tools as scheduler_tools
+    from openjarvis.core.registry import ToolRegistry
+
+    _repopulate_cli_registries()
+    if not ToolRegistry.contains("set_reminder"):
+        importlib.reload(reminder_tool)
+        importlib.reload(scheduler_tools)
+    return SimpleNamespace(
+        tools=SimpleNamespace(enabled=enabled_tools),
+        agent=SimpleNamespace(tools=""),
+        system_prompt=SimpleNamespace(timezone="Europe/Paris"),
+    )
+
+
+def test_served_reminder_tools_get_the_live_scheduler(tmp_path):
+    from openjarvis.cli.serve import _build_serve_tools
+    from openjarvis.scheduler.scheduler import TaskScheduler
+    from openjarvis.scheduler.store import SchedulerStore
+
+    scheduler = TaskScheduler(SchedulerStore(tmp_path / "s.db"))
+    tools = _build_serve_tools(
+        _serve_config(["think", "set_reminder", "schedule_task"]),
+        engine=object(),
+        model_name="m",
+        task_scheduler=scheduler,
+        agent_name="orchestrator",
+    )
+    by_name = {tool.spec.name: tool for tool in tools}
+    assert set(by_name) == {"think", "set_reminder", "schedule_task"}
+    assert by_name["set_reminder"].execute(message="Call", in_minutes=5).success
+    assert [task.prompt for task in scheduler.list_tasks()] == ["Call"]
+    assert by_name["schedule_task"]._default_agent == "orchestrator"
+    scheduler.close()
+
+
+def test_reminder_tools_are_not_offered_without_a_scheduler():
+    from openjarvis.cli.serve import _build_serve_tools
+
+    tools = _build_serve_tools(
+        _serve_config(["think", "set_reminder", "schedule_task"]),
+        engine=object(),
+        model_name="m",
+    )
+    assert [tool.spec.name for tool in tools] == ["think"]

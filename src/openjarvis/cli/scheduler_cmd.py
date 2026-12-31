@@ -60,7 +60,11 @@ def scheduler_create(
     tools: str,
 ) -> None:
     """Create a new scheduled task."""
+    from openjarvis.core.config import load_config
+    from openjarvis.prompt.time_context import valid_timezone
+
     console = Console()
+    zone = valid_timezone(load_config().system_prompt.timezone)
     store = _get_store()
     try:
         sched = _get_scheduler(store)
@@ -70,6 +74,7 @@ def scheduler_create(
             schedule_value=schedule_value,
             agent=agent,
             tools=tools,
+            metadata={"timezone": zone or "local"},
         )
         console.print(f"[green]Created task {task.id}[/green]")
         console.print(f"  Type: {task.schedule_type}")
@@ -303,7 +308,10 @@ def scheduler_run_task(agent_name: str, dry_run: bool) -> None:
     help="Seconds between poll cycles.",
 )
 def scheduler_start(poll_interval: int) -> None:
-    """Start the scheduler daemon (foreground)."""
+    """Fire reminders in the foreground.
+
+    Scheduled prompts need the assistant, so `jarvis serve` runs those.
+    """
     console = Console()
     store = _get_store()
 
