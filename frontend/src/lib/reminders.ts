@@ -48,7 +48,7 @@ export async function takeNewItems(): Promise<FiredItem[]> {
   const fresh = cursor === null ? [] : items.filter((item) => seen === null || item.id > seen);
   // A position beyond the newest item means that the database was reset.
   const next = items.length > 0 ? items[items.length - 1].id : latest;
-  if (seen === null || next > seen || latest < seen) localStorage.setItem(CURSOR_KEY, String(next));
+  if (seen === null || next > seen || (cursor !== null && latest < cursor)) localStorage.setItem(CURSOR_KEY, String(next));
   return fresh;
 }
 

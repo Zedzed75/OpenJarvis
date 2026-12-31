@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import importlib.util
 import re
 from pathlib import Path
 from unittest.mock import MagicMock
@@ -93,7 +94,52 @@ def test_an_approved_action_reports_the_refusal(executor, payload, no_network):
 
 
 def test_there_is_no_gmail_sending_channel():
-    import openjarvis.channels  # noqa: F401
-    from openjarvis.core.registry import ChannelRegistry
+    # The registry is emptied between tests, so look at the modules themselves.
+    from openjarvis import channels
 
-    assert not ChannelRegistry.contains("gmail")
+    assert "gmail" not in channels._CHANNEL_MODULES
+    assert importlib.util.find_spec("openjarvis.channels.gmail") is None
+
+
+@pytest.mark.parametrize("host", ["smtp.gmail.com", "SMTP-relay.gmail.com."])
+def test_the_email_channel_does_not_send_through_google(host, monkeypatch):
+    from openjarvis.channels import email_channel
+
+    smtp = MagicMock()
+    monkeypatch.setattr(email_channel.smtplib, "SMTP", smtp)
+    channel = email_channel.EmailChannel(smtp_host=host, username="me", password="x")
+    assert channel.send("someone@example.com", "hi") is False
+    smtp.assert_not_called()
+
+
+def test_the_email_channel_does_not_mark_gmail_as_read():
+    from openjarvis.channels.email_channel import EmailChannel
+
+    channel = EmailChannel(
+        smtp_host="smtp.example.com", imap_host="imap.gmail.com", username="me"
+    )
+    channel.connect()
+    assert channel._listener_thread is None
+
+
+@pytest.mark.parametrize("method", ["POST", "PATCH", "PUT", "DELETE"])
+def test_the_http_tool_cannot_write_to_google(method, no_network, monkeypatch):
+    from openjarvis.tools import http_request
+
+    monkeypatch.setattr(http_request, "check_ssrf", lambda url: None)
+    result = http_request.HttpRequestTool().execute(
+        url="https://www.googleapis.com/calendar/v3/calendars/primary/events",
+        method=method,
+    )
+    assert result.success is False
+    assert "read-only" in result.content
+    assert no_network == []
+
+
+def test_file_tools_cannot_read_stored_tokens(tmp_path, monkeypatch):
+    from openjarvis.security.file_policy import is_sensitive_file
+
+    monkeypatch.setenv("OPENJARVIS_HOME", str(tmp_path))
+    assert is_sensitive_file(tmp_path / "connectors" / "google.json")
+    assert is_sensitive_file(tmp_path / "x" / ".." / "connectors" / "google.json")
+    assert not is_sensitive_file(tmp_path / "notes.txt")

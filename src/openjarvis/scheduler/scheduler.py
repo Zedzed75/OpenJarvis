@@ -117,6 +117,7 @@ class TaskScheduler:
         self._bus = bus
         self._stop_event = threading.Event()
         self._thread: Optional[threading.Thread] = None
+        self._reminder_thread: Optional[threading.Thread] = None
         self._lock = threading.Lock()
 
     # -- Public API ----------------------------------------------------------
@@ -142,22 +143,28 @@ class TaskScheduler:
             return self._store.latest_run_id()
 
     def start(self) -> None:
-        """Start the background polling daemon thread."""
+        """Start polling, with reminders on a thread that no prompt can hold up."""
         if self._thread is not None and self._thread.is_alive():
             return
         self._stop_event.clear()
+        self._normalize_stored_times()
         self._thread = threading.Thread(
-            target=self._poll_loop, daemon=True, name="jarvis-scheduler"
+            target=self._poll_loop, args=(False,), daemon=True, name="jarvis-scheduler"
+        )
+        self._reminder_thread = threading.Thread(
+            target=self._poll_loop, args=(True,), daemon=True, name="jarvis-reminders"
         )
         self._thread.start()
+        self._reminder_thread.start()
         logger.info("Scheduler started (poll_interval=%ds)", self._poll_interval)
 
     def stop(self) -> None:
-        """Signal the background thread to stop and wait for it."""
+        """Signal the threads to stop and give running work a moment to finish."""
         self._stop_event.set()
-        if self._thread is not None:
-            self._thread.join(timeout=self._poll_interval + 5)
-            self._thread = None
+        for thread in (self._reminder_thread, self._thread):
+            if thread is not None:
+                thread.join(timeout=5)
+        self._thread = self._reminder_thread = None
         logger.info("Scheduler stopped")
 
     def create_task(
@@ -222,22 +229,60 @@ class TaskScheduler:
 
     # -- Background loop -----------------------------------------------------
 
-    def _poll_loop(self) -> None:
-        """Poll for due tasks and execute them until stopped."""
+    def _poll_loop(self, reminders: bool) -> None:
+        """Poll for due reminders, or for due prompts, until stopped."""
         while not self._stop_event.is_set():
             try:
-                self._poll_once()
+                self._poll_once(reminders)
             except Exception:
                 logger.exception("Scheduler poll error")
             self._stop_event.wait(timeout=self._poll_interval)
 
-    def _poll_once(self) -> None:
-        """Run every due task, reminders first: they are instant, prompts are not."""
+    def _poll_once(self, reminders: bool) -> None:
+        """Run every due reminder, or every due prompt.
+
+        Prompts wait for a system: without one they would be used up by a dry run.
+        """
+        if not reminders and self._system is None:
+            return
         with self._lock:
             due = self._store.get_due_tasks(_now_iso())
-        tasks = [ScheduledTask.from_dict(d) for d in due]
-        for task in sorted(tasks, key=lambda t: not _is_reminder(t)):
-            self._execute_task(task)
+        for task in map(ScheduledTask.from_dict, due):
+            if self._stop_event.is_set():
+                return
+            if _is_reminder(task) != reminders:
+                continue
+            try:
+                if self._claim(task):
+                    self._execute_task(task)
+            except Exception:
+                logger.exception("Could not run task %s", task.id)
+
+    def _claim(self, task: ScheduledTask) -> bool:
+        """Reserve this run, so that no other poll or process repeats it.
+
+        Returns ``False`` if the task was paused, cancelled or taken meanwhile. A
+        prompt interrupted by a shutdown is not repeated: it may have acted already.
+        """
+        following = None
+        if task.schedule_type != "once":
+            following = self._compute_next_run(task)
+        with self._lock:
+            return self._store.claim_run(task.id, task.next_run, following)
+
+    def _normalize_stored_times(self) -> None:
+        """Convert one-time tasks saved by older versions, which kept any offset."""
+        with self._lock:
+            for d in self._store.list_tasks(status="active"):
+                if d["schedule_type"] != "once" or d["last_run"] or not d["next_run"]:
+                    continue
+                try:
+                    next_run = self._compute_next_run(ScheduledTask.from_dict(d))
+                except (ValueError, KeyError):
+                    logger.warning("Task %s has an unreadable time", d["id"])
+                    continue
+                if next_run != d["next_run"]:
+                    self._store.update_task({**d, "next_run": next_run})
 
     def _execute_task(self, task: ScheduledTask) -> None:
         """Execute a single due task and log the result."""
@@ -299,7 +344,7 @@ class TaskScheduler:
             d = self._store.get_task(task.id)
             if d is not None:
                 d["last_run"] = finished_at
-                if d["status"] != "cancelled":
+                if d["status"] == "active":
                     next_run = self._compute_next_run(ScheduledTask.from_dict(d))
                     d["next_run"] = next_run
                     if next_run is None:
@@ -378,16 +423,17 @@ class TaskScheduler:
 
         if now.tzinfo is None:
             now = now.replace(tzinfo=timezone.utc)
-        if timezone_name == "local":
-            # Naive wall-clock time, so the system applies its own DST rules.
-            wall_clock = now.astimezone().replace(tzinfo=None)
-            upcoming = croniter(cron_expr, wall_clock).get_next(datetime)
-            return upcoming.astimezone(timezone.utc).isoformat()
-        local_now = now.astimezone(ZoneInfo(timezone_name)) if timezone_name else now
-        next_local = croniter(cron_expr, local_now).get_next(datetime)
-        if next_local.tzinfo is None:
-            next_local = next_local.replace(tzinfo=local_now.tzinfo)
-        return next_local.astimezone(timezone.utc).isoformat()
+        local = timezone_name == "local"
+        zone = None if local else ZoneInfo(timezone_name or "UTC")
+        # Step through wall-clock times. In the hour repeated in autumn, each one
+        # then runs once, and one that maps to the past is skipped.
+        upcoming = croniter(cron_expr, now.astimezone(zone).replace(tzinfo=None))
+        while True:
+            wall_clock = upcoming.get_next(datetime)
+            moment = wall_clock if local else wall_clock.replace(tzinfo=zone)
+            next_run = moment.astimezone(timezone.utc)
+            if next_run > now:
+                return next_run.isoformat()
 
 
 __all__ = [

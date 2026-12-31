@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import json
+import threading
 import time
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
@@ -10,11 +12,18 @@ from zoneinfo import ZoneInfo
 
 import pytest
 
+from openjarvis.core.types import ToolCall
+from openjarvis.prompt.time_context import (
+    reset_request_timezone,
+    set_request_timezone,
+)
+from openjarvis.scheduler import reminder_tool
 from openjarvis.scheduler.reminder_tool import SetReminderTool
 from openjarvis.scheduler.runtime import bind_scheduler_tools, build_task_scheduler
 from openjarvis.scheduler.scheduler import TaskScheduler
 from openjarvis.scheduler.store import SchedulerStore
-from openjarvis.scheduler.tools import ScheduleTaskTool
+from openjarvis.scheduler.tools import ListScheduledTasksTool, ScheduleTaskTool
+from openjarvis.tools._stubs import ToolExecutor
 
 PARIS = "Europe/Paris"
 PAST = "2026-01-01T00:00:00+00:00"
@@ -48,6 +57,11 @@ def wait_until(condition, timeout=5.0):
     return False
 
 
+def poll(scheduler):
+    scheduler._poll_once(reminders=True)
+    scheduler._poll_once(reminders=False)
+
+
 def next_run(scheduler):
     (task,) = scheduler.list_tasks()
     return datetime.fromisoformat(task.next_run)
@@ -73,6 +87,53 @@ class TestSettingAReminder:
         a_minute_ago = datetime.now(ZoneInfo(PARIS)) - timedelta(minutes=1)
         reminder.execute(message="Call", at=a_minute_ago.strftime("%H:%M"))
         assert next_run(scheduler) > datetime.now(timezone.utc)
+
+    # The model gets day arithmetic wrong ("Monday" became a Saturday), so the
+    # tool takes the day by name.
+    @pytest.mark.parametrize("day", ["monday", "Friday", "sunday"])
+    def test_a_named_day_is_the_next_such_day(self, reminder, scheduler, day):
+        result = reminder.execute(message="Rent", at=f"{day} 17:00")
+        assert result.success, result.content
+        local = next_run(scheduler).astimezone(ZoneInfo(PARIS))
+        assert f"{local:%A %H:%M}" == f"{day.title()} 17:00"
+        assert local > datetime.now(ZoneInfo(PARIS))
+        assert local - datetime.now(ZoneInfo(PARIS)) <= timedelta(days=7, hours=1)
+
+    @pytest.mark.parametrize(
+        ("at", "expected"),
+        [
+            ("next wednesday 10:00", "Wednesday 10:00"),
+            ("Wednesday at 10", "Wednesday 10:00"),
+            ("dimanche 11h30", "Sunday 11:30"),
+            ("vendredi à 18h", "Friday 18:00"),
+            ("monday 5pm", "Monday 17:00"),
+            ("monday 12:15 am", "Monday 00:15"),
+            ("monday 12pm", "Monday 12:00"),
+        ],
+    )
+    def test_other_ways_to_say_it(self, reminder, scheduler, at, expected):
+        result = reminder.execute(message="x", at=at)
+        assert result.success, result.content
+        local = next_run(scheduler).astimezone(ZoneInfo(PARIS))
+        assert f"{local:%A %H:%M}" == expected
+
+    @pytest.mark.parametrize("at", ["tonight 8", "tonight 20:00", "ce soir 20h"])
+    def test_tonight_is_the_evening(self, at):
+        clock = reminder_tool._CLOCK.fullmatch(at)
+        assert reminder_tool._clock_time(clock) == (20, 0)
+
+    def test_tomorrow(self, reminder, scheduler):
+        reminder.execute(message="Vet", at="tomorrow 09:00")
+        local = next_run(scheduler).astimezone(ZoneInfo(PARIS))
+        tomorrow = datetime.now(ZoneInfo(PARIS)).date() + timedelta(days=1)
+        assert (local.date(), local.hour) == (tomorrow, 9)
+
+    def test_the_list_shows_local_times(self, reminder, scheduler):
+        lister = ListScheduledTasksTool()
+        bind_scheduler_tools([lister], scheduler, timezone_name=PARIS)
+        reminder.execute(message="Rent", at="2099-06-15T17:00")
+        (listed,) = json.loads(lister.execute().content)
+        assert listed["next_run"] == "Monday 2099-06-15 17:00"
 
     @pytest.mark.parametrize(
         ("repeat", "cron"),
@@ -102,6 +163,12 @@ class TestSettingAReminder:
             {"message": "x", "in_minutes": 5, "at": "17:00"},
             {"message": "x", "at": "2020-01-01T10:00"},
             {"message": "x", "at": "teatime"},
+            {"message": "x", "at": "monday"},
+            {"message": "x", "at": "today 00:00"},
+            {"message": "x", "at": "25:00"},
+            {"message": "x", "at": "8"},
+            {"message": "x", "at": "monday 5:"},
+            {"message": "x", "at": "monday 17pm"},
             {"message": "x", "at": "17:00", "repeat": "hourly"},
             {"message": "x", "in_minutes": 5, "repeat": "daily"},
         ],
@@ -123,7 +190,7 @@ class TestFiring:
         system = MagicMock()
         scheduler = TaskScheduler(store, system, poll_interval=1)
         scheduler.create_task("Call the vet", "once", PAST, metadata={"reminder": True})
-        scheduler._poll_once()
+        poll(scheduler)
         (run,) = scheduler.runs_after(0)
         assert (run["result"], run["reminder"]) == ("Call the vet", True)
         system.ask.assert_not_called()
@@ -135,8 +202,8 @@ class TestFiring:
         system.ask.return_value = {"content": "Sunny", "tool_results": []}
         scheduler = TaskScheduler(store, system, poll_interval=1)
         task = scheduler.create_task("Weather?", "once", PAST)
-        scheduler._poll_once()
-        scheduler._poll_once()
+        poll(scheduler)
+        poll(scheduler)
         assert system.ask.call_count == 1
         assert store.get_task(task.id)["status"] == "completed"
         assert [r["result"] for r in scheduler.runs_after(0)] == ["Sunny"]
@@ -146,26 +213,72 @@ class TestFiring:
         system.ask.return_value = {"content": "Unknown agent: x", "error": True}
         scheduler = TaskScheduler(store, system, poll_interval=1)
         scheduler.create_task("Weather?", "once", PAST)
-        scheduler._poll_once()
+        poll(scheduler)
         (run,) = scheduler.runs_after(0)
         assert run["success"] is False
         assert "Unknown agent" in run["error"]
 
-    def test_reminders_are_not_held_up_by_a_slow_task(self, store):
-        order = []
+    def test_a_running_prompt_does_not_hold_up_reminders(self, store):
+        started, release = threading.Event(), threading.Event()
         system = MagicMock()
-        system.ask.side_effect = lambda *a, **k: order.append("task") or "done"
-        bus = MagicMock()
-        bus.publish.side_effect = lambda kind, data: (
-            order.append("reminder")
-            if kind == "scheduler_task_end" and data["result"] == "Call"
-            else None
-        )
-        scheduler = TaskScheduler(store, system, poll_interval=1, bus=bus)
+        system.ask.side_effect = lambda *a, **k: started.set() or release.wait(5)
+        scheduler = TaskScheduler(store, system, poll_interval=0.02)
         scheduler.create_task("slow", "once", PAST)
-        scheduler.create_task("Call", "once", PAST, metadata={"reminder": True})
-        scheduler._poll_once()
-        assert order == ["reminder", "task"]
+        scheduler.start()
+        try:
+            assert started.wait(5)
+            scheduler.create_task("Call", "once", PAST, metadata={"reminder": True})
+            assert wait_until(lambda: scheduler.runs_after(0))
+            assert scheduler.runs_after(0)[0]["result"] == "Call"
+        finally:
+            release.set()
+            scheduler.stop()
+
+    @pytest.mark.parametrize("change", ["cancel_task", "pause_task"])
+    def test_a_queued_task_can_still_be_stopped(self, store, change):
+        system = MagicMock()
+        scheduler = TaskScheduler(store, system)
+        tasks = [scheduler.create_task(n, "once", PAST) for n in ("a", "b")]
+        system.ask.side_effect = lambda *a, **k: (
+            getattr(scheduler, change)(tasks[1].id) or "ok"
+        )
+        poll(scheduler)
+        assert [call.args[0] for call in system.ask.call_args_list] == ["a"]
+
+    def test_two_processes_do_not_run_a_task_twice(self, tmp_path):
+        both = [TaskScheduler(SchedulerStore(tmp_path / "s.db")) for _ in range(2)]
+        task = both[0].create_task("x", "once", PAST, metadata={"reminder": True})
+        assert [scheduler._claim(task) for scheduler in both] == [True, False]
+        for scheduler in both:
+            scheduler.close()
+
+    def test_an_interrupted_prompt_is_not_repeated(self, store):
+        scheduler = TaskScheduler(store, MagicMock())
+        assert scheduler._claim(scheduler.create_task("x", "once", PAST))
+        restarted = TaskScheduler(store, MagicMock())
+        poll(restarted)
+        restarted._system.ask.assert_not_called()
+
+    def test_without_a_system_prompts_wait(self, store):
+        scheduler = TaskScheduler(store)
+        task = scheduler.create_task("x", "once", PAST)
+        poll(scheduler)
+        assert store.get_task(task.id)["status"] == "active"
+
+    def test_one_broken_task_does_not_stop_the_others(self, store):
+        scheduler = TaskScheduler(store)
+        broken = scheduler.create_task("bad", "cron", "0 8 * * *")
+        store.update_task(
+            {
+                **broken.to_dict(),
+                "schedule_value": "nonsense",
+                "next_run": PAST,
+                "metadata": {"reminder": True},
+            }
+        )
+        scheduler.create_task("good", "once", PAST, metadata={"reminder": True})
+        poll(scheduler)
+        assert [run["result"] for run in scheduler.runs_after(0)] == ["good"]
 
     def test_a_task_cancelled_while_running_stays_cancelled(self, store):
         scheduler = TaskScheduler(store, None, poll_interval=1)
@@ -195,7 +308,7 @@ class TestFiring:
         first.close()
         second = SchedulerStore(path)
         scheduler = TaskScheduler(second, poll_interval=1)
-        scheduler._poll_once()
+        poll(scheduler)
         assert scheduler.runs_after(0)[0]["result"] == "Missed"
         second.close()
 
@@ -229,6 +342,69 @@ class TestTimeZones:
         local = datetime.fromisoformat(run).astimezone()
         assert (local.hour, local.minute) == (8, 0)
 
+    def test_tasks_saved_by_older_versions_are_converted(self, scheduler, store):
+        task = scheduler.create_task("x", "once", "2099-01-15T17:40:00+01:00")
+        store.update_task({**task.to_dict(), "next_run": "2099-01-15T17:40:00+01:00"})
+        scheduler.start()
+        scheduler.stop()
+        assert store.get_task(task.id)["next_run"] == "2099-01-15T16:40:00+00:00"
+
+    def test_a_time_in_the_repeated_autumn_hour_fires_once(self):
+        # Paris clocks go from 03:00 back to 02:00 on 2026-10-25 at 01:00 UTC.
+        now = datetime(2026, 10, 24, 12, tzinfo=timezone.utc)
+        runs = []
+        for _ in range(2):
+            now = datetime.fromisoformat(
+                TaskScheduler._compute_next_cron("30 2 * * *", now, PARIS)
+            )
+            runs.append(now.isoformat())
+        assert runs == ["2026-10-25T00:30:00+00:00", "2026-10-26T01:30:00+00:00"]
+
+    @pytest.mark.parametrize("zone", [PARIS, "local"])
+    def test_the_next_run_is_never_in_the_past(self, zone):
+        now = datetime(2026, 10, 25, 1, 5, tzinfo=timezone.utc)
+        run = TaskScheduler._compute_next_cron("*/30 * * * *", now, zone)
+        assert datetime.fromisoformat(run) > now
+
+    @pytest.mark.parametrize(
+        ("at", "expected"),
+        [
+            ("17:00", "2099-06-15T15:00:00+00:00"),
+            ("09:00", "2099-06-16T07:00:00+00:00"),
+            ("monday 17:00", "2099-06-15T15:00:00+00:00"),
+            ("monday 09:00", "2099-06-22T07:00:00+00:00"),
+            ("tuesday 09:00", "2099-06-16T07:00:00+00:00"),
+        ],
+    )
+    def test_a_clock_time_is_today_unless_past(self, monkeypatch, at, expected):
+        class Frozen(datetime):
+            @classmethod
+            def now(cls, tz=None):  # Monday, 14:00 in Paris
+                return cls(2099, 6, 15, 12, tzinfo=timezone.utc).astimezone(tz)
+
+        monkeypatch.setattr(reminder_tool, "datetime", Frozen)
+        moment = reminder_tool._parse_at(at, PARIS)
+        assert moment.astimezone(timezone.utc).isoformat() == expected
+
+    def test_without_a_named_zone_the_machine_clock_is_used(self, scheduler):
+        tool = SetReminderTool()
+        bind_scheduler_tools([tool], scheduler)
+        assert tool.execute(message="x", at="2099-06-15T17:00").success
+        assert next_run(scheduler) == datetime(2099, 6, 15, 17).astimezone(timezone.utc)
+
+    def test_the_browser_zone_reaches_the_tool(self, scheduler):
+        # Tools run on worker threads, which do not inherit the request context.
+        tool = SetReminderTool()
+        bind_scheduler_tools([tool], scheduler, timezone_name=PARIS)
+        token = set_request_timezone("America/New_York")
+        try:
+            arguments = json.dumps({"message": "x", "at": "2099-06-15T17:00"})
+            call = ToolCall(id="1", name="set_reminder", arguments=arguments)
+            assert ToolExecutor([tool]).execute(call).success
+        finally:
+            reset_request_timezone(token)
+        assert next_run(scheduler).isoformat() == "2099-06-15T21:00:00+00:00"
+
 
 class TestScheduleTaskLimits:
     @pytest.fixture()
@@ -258,6 +434,10 @@ class TestScheduleTaskLimits:
     def test_an_allowed_tool_is_accepted(self, tool, scheduler):
         assert self.run(tool, tools="web_search").success
         assert scheduler.list_tasks()[0].tools == "web_search"
+
+    def test_tools_may_be_given_as_a_list(self, tool, scheduler):
+        assert self.run(tool, tools=["web_search"]).success
+        assert self.run(tool, tools=["shell_exec"]).success is False
 
     def test_it_defaults_to_the_serving_agent_and_local_time(self, tool, scheduler):
         assert self.run(tool).success
@@ -294,7 +474,7 @@ class TestRuntime:
     def test_runs_after_returns_only_newer_runs(self, scheduler):
         for text in ("a", "b"):
             scheduler.create_task(text, "once", PAST, metadata={"reminder": True})
-        scheduler._poll_once()
+        poll(scheduler)
         runs = scheduler.runs_after(0)
         assert [r["result"] for r in runs] == ["a", "b"]
         assert [r["result"] for r in scheduler.runs_after(runs[0]["id"])] == ["b"]

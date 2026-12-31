@@ -69,6 +69,16 @@ describe('takeNewItems', () => {
     expect(await takeNewItems()).toEqual([]);
   });
 
+  it('ignores a late answer from an earlier poll', async () => {
+    await visitedAt(7);
+    vi.mocked(apiFetch).mockImplementationOnce(async () => {
+      localStorage.setItem('openjarvis-reminders-seen', '8');
+      return new Response(JSON.stringify({ available: true, latest: 7, items: [] }));
+    });
+    await takeNewItems();
+    expect(readCursor()).toBe(8);
+  });
+
   it('recovers when the server database was reset', async () => {
     await visitedAt(50);
     reply(2);

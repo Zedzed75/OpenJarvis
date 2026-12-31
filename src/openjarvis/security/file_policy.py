@@ -5,6 +5,8 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Iterable, Iterator, List, Union
 
+from openjarvis.core.paths import get_config_dir
+
 DEFAULT_SENSITIVE_PATTERNS: frozenset[str] = frozenset(
     {
         ".env",
@@ -57,7 +59,15 @@ def is_sensitive_file(path: Union[str, Path]) -> bool:
     except ImportError:
         check = _is_sensitive_file_py
 
-    return any(check(str(candidate)) for candidate in _paths_for_policy(Path(path)))
+    return any(
+        check(str(candidate)) or _is_connector_credential(candidate)
+        for candidate in _paths_for_policy(Path(path))
+    )
+
+
+def _is_connector_credential(path: Path) -> bool:
+    """Tokens of connected accounts are for the connectors only, never for tools."""
+    return path.is_relative_to(get_config_dir() / "connectors")
 
 
 def _paths_for_policy(path: Path) -> Iterator[Path]:

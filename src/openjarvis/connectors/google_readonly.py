@@ -7,6 +7,9 @@ create, change, send or delete anything, whatever scopes a stored token carries.
 from __future__ import annotations
 
 from typing import NoReturn
+from urllib.parse import urlsplit
+
+_MAIL_DOMAINS = ("gmail.com", "googlemail.com", "google.com")
 
 
 class GoogleReadOnlyError(PermissionError):
@@ -18,4 +21,28 @@ def refuse_google_write(action: str) -> NoReturn:
     raise GoogleReadOnlyError(f"Refused to {action}: Google access is read-only")
 
 
-__all__ = ["GoogleReadOnlyError", "refuse_google_write"]
+def _within(host: str, *domains: str) -> bool:
+    host = host.strip().lower().rstrip(".")
+    return any(host == domain or host.endswith(f".{domain}") for domain in domains)
+
+
+def is_google_mail_host(host: str) -> bool:
+    """Return whether *host* is a Google SMTP or IMAP server."""
+    return _within(host, *_MAIL_DOMAINS)
+
+
+def check_google_request(method: str, url: str) -> None:
+    """Refuse a request to a Google API that is not a plain read."""
+    host = urlsplit(url).hostname or ""
+    if method.upper() not in ("GET", "HEAD", "OPTIONS") and _within(
+        host, "googleapis.com"
+    ):
+        refuse_google_write(f"send {method.upper()} to {host}")
+
+
+__all__ = [
+    "GoogleReadOnlyError",
+    "check_google_request",
+    "is_google_mail_host",
+    "refuse_google_write",
+]

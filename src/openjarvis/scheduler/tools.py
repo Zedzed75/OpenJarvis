@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import json
+from datetime import datetime
 from typing import Any, Optional
+from zoneinfo import ZoneInfo
 
 from openjarvis.core.registry import ToolRegistry
 from openjarvis.core.types import ToolResult
@@ -70,14 +72,14 @@ class ScheduleTaskTool(BaseTool):
             category="scheduler",
         )
 
-    def _refusal(self, agent: str, tools: Any) -> str:
+    def _refusal(self, agent: str, tools: str) -> str:
         """Explain why the task may not use *agent* or *tools*, or return ``""``."""
         if self._allowed_tools is None:
             return ""
         if agent not in ("simple", self._default_agent):
             return f"Not scheduled: agent {agent!r} is not available here."
-        names = tools if isinstance(tools, list) else str(tools).split(",")
-        denied = sorted({n.strip() for n in names if n.strip()} - self._allowed_tools)
+        names = {name.strip() for name in tools.split(",") if name.strip()}
+        denied = sorted(names - self._allowed_tools)
         if denied:
             return f"Not scheduled: tools not available here: {', '.join(denied)}."
         return ""
@@ -103,6 +105,8 @@ class ScheduleTaskTool(BaseTool):
             )
         agent = params.get("agent") or self._default_agent
         tools = params.get("tools") or ""
+        if isinstance(tools, list):
+            tools = ",".join(map(str, tools))
         refusal = self._refusal(agent, tools)
         if refusal:
             return ToolResult(tool_name="schedule_task", content=refusal, success=False)
@@ -141,12 +145,16 @@ class ListScheduledTasksTool(BaseTool):
 
     tool_id = "list_scheduled_tasks"
     _scheduler: Optional[Any] = None
+    _timezone: str = ""
 
     @property
     def spec(self) -> ToolSpec:
         return ToolSpec(
             name="list_scheduled_tasks",
-            description="List all scheduled tasks, optionally filtered by status.",
+            description=(
+                "List reminders and scheduled tasks, with next_run in local time. "
+                "Use status 'active' for the ones still to come."
+            ),
             parameters={
                 "type": "object",
                 "properties": {
@@ -173,6 +181,14 @@ class ListScheduledTasksTool(BaseTool):
             status = params.get("status")
             tasks = self._scheduler.list_tasks(status=status)
             items = [t.to_dict() for t in tasks]
+            zone_name, _ = resolve_timezone(self._timezone)
+            zone = ZoneInfo(zone_name) if zone_name else None
+            for item in items:
+                # Stored in UTC, which the model would repeat as local time.
+                for key in ("next_run", "last_run"):
+                    if item[key]:
+                        local = datetime.fromisoformat(item[key]).astimezone(zone)
+                        item[key] = f"{local:%A %Y-%m-%d %H:%M}"
             return ToolResult(
                 tool_name="list_scheduled_tasks",
                 content=json.dumps(items, default=str),

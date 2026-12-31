@@ -15,6 +15,7 @@ from openjarvis.channels._stubs import (
     ChannelMessage,
     ChannelStatus,
 )
+from openjarvis.connectors.google_readonly import is_google_mail_host
 from openjarvis.core.events import EventBus, EventType
 from openjarvis.core.registry import ChannelRegistry
 
@@ -84,7 +85,10 @@ class EmailChannel(BaseChannel):
         self._stop_event.clear()
         self._status = ChannelStatus.CONNECTING
 
-        if self._imap_host:
+        if is_google_mail_host(self._imap_host):
+            # Polling marks messages as read. Use the gmail_imap connector instead.
+            logger.warning("Not polling Gmail: Google access is read-only")
+        elif self._imap_host:
             self._listener_thread = threading.Thread(
                 target=self._imap_poll_loop,
                 daemon=True,
@@ -115,6 +119,10 @@ class EmailChannel(BaseChannel):
         """Send an email via SMTP. ``channel`` is the recipient address."""
         if not self._smtp_host or not self._username:
             logger.warning("Cannot send: email not configured")
+            return False
+
+        if is_google_mail_host(self._smtp_host):
+            logger.warning("Refused to send an email: Google access is read-only")
             return False
 
         try:

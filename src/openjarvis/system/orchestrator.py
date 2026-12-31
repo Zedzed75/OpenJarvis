@@ -345,9 +345,13 @@ class QueryOrchestrator:
 
         s = self._system
         tools: List[BaseTool] = []
+        # Tools already served keep their configuration, and MCP tools exist only here.
+        served = {tool.spec.name: tool for tool in s.tools or []}
         for name in tool_names:
             try:
-                if name == "retrieval" and s.memory_backend:
+                if name in served:
+                    tools.append(served[name])
+                elif name == "retrieval" and s.memory_backend:
                     from openjarvis.tools.retrieval import RetrievalTool
 
                     tools.append(RetrievalTool(s.memory_backend))

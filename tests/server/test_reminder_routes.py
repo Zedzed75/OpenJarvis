@@ -32,7 +32,7 @@ def scheduler(tmp_path):
 
 def fire(scheduler, text):
     scheduler.create_task(text, "once", PAST, metadata={"reminder": True})
-    scheduler._poll_once()
+    scheduler._poll_once(reminders=True)
 
 
 def test_a_client_gets_only_what_fired_after_its_position(engine, scheduler):

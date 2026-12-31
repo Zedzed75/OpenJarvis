@@ -110,6 +110,21 @@ class SchedulerStore:
         ).fetchall()
         return [self._row_to_dict(r) for r in rows]
 
+    def claim_run(
+        self, task_id: str, next_run: Optional[str], following: Optional[str]
+    ) -> bool:
+        """Move a due task on to *following*, or complete it when that is ``None``.
+
+        Returns ``False`` if the task is no longer active and due at *next_run*.
+        """
+        cursor = self._conn.execute(
+            "UPDATE scheduled_tasks SET next_run = ?, status = ? "
+            "WHERE id = ? AND status = 'active' AND next_run = ?",
+            (following, "active" if following else "completed", task_id, next_run),
+        )
+        self._conn.commit()
+        return cursor.rowcount == 1
+
     def update_task(self, task: Dict[str, Any]) -> None:
         """Update an existing task (same as save_task — uses INSERT OR REPLACE)."""
         self.save_task(task)

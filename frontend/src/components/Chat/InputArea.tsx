@@ -166,7 +166,7 @@ export function InputArea() {
 
   const sendMessage = useCallback(async (dictated?: string) => {
     const content = (dictated ?? input).trim();
-    if (!content || streamState.isStreaming) return;
+    if (!content || streamState.isStreaming || modelLoading) return;
     if (!selectedModel) {
       toast.error('Pick a model first (⌘K)');
       return;
@@ -528,6 +528,7 @@ export function InputArea() {
     activeId,
     selectedModel,
     streamState.isStreaming,
+    modelLoading,
     createConversation,
     addMessage,
     updateLastAssistant,
@@ -537,6 +538,13 @@ export function InputArea() {
     temperature,
     maxTokens,
   ]);
+
+  // Transcription takes seconds. By then another chat or reply may be active, so
+  // dictation must send with the current state, not the one at the click.
+  const latestSendRef = useRef(sendMessage);
+  useEffect(() => {
+    latestSendRef.current = sendMessage;
+  });
 
   const offerSpokenReplies = async () => {
     if (spokenRepliesOffered.current) return;
@@ -577,7 +585,7 @@ export function InputArea() {
     }
     // Shown even when sending, so the words survive if no model is selected.
     setInput(outcome.text);
-    if (outcome.kind === 'send') await sendMessage(outcome.text);
+    if (outcome.kind === 'send') await latestSendRef.current(outcome.text);
     else void offerSpokenReplies();
   };
 

@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import atexit
 import concurrent.futures
+import contextvars
 import json
 import logging
 import queue
@@ -16,6 +17,7 @@ import threading
 import time
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
+from functools import partial
 from typing import Any, Callable, Dict, List, Optional
 
 from openjarvis.core.events import EventBus, EventType
@@ -53,7 +55,9 @@ class _BoundedToolRunner:
         self._ensure_started()
         future: concurrent.futures.Future[ToolResult] = concurrent.futures.Future()
         try:
-            self._queue.put_nowait((future, function, params))
+            # Carry over the request's context, such as the user's time zone.
+            run = partial(contextvars.copy_context().run, function)
+            self._queue.put_nowait((future, run, params))
         except queue.Full:
             return None
         return future

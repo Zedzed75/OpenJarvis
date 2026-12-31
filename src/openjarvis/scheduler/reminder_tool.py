@@ -14,7 +14,25 @@ from openjarvis.prompt.time_context import resolve_timezone
 from openjarvis.tools._stubs import BaseTool, ToolSpec
 
 _REPEAT_DAYS = {"daily": "*", "weekdays": "1-5", "weekly": None}
-_CLOCK = re.compile(r"(\d{1,2}):(\d{2})")
+# The model passes on the user's own words, so English and French are both read.
+_WEEKDAYS = {
+    name: index
+    for names in (
+        "monday tuesday wednesday thursday friday saturday sunday",
+        "lundi mardi mercredi jeudi vendredi samedi dimanche",
+    )
+    for index, name in enumerate(names.split())
+}
+_TODAY = ("today", "tonight", "aujourd'hui", "ce soir")
+_TOMORROW = ("tomorrow", "demain")
+_CLOCK = re.compile(
+    rf"(?:(?:next|this|on)\s+)?"
+    rf"(?:(?P<day>{'|'.join((*_TODAY, *_TOMORROW, *_WEEKDAYS))})\s+)?"
+    rf"(?:(?:at|à)\s+)?"
+    rf"(?P<hour>\d{{1,2}})(?P<sep>[:h])?(?P<minute>(?<=[:h])\d{{2}})?"
+    rf"\s*(?P<half>am|pm)?",
+    re.IGNORECASE,
+)
 _MAX_MINUTES = 5 * 366 * 24 * 60
 
 
@@ -28,8 +46,28 @@ def _parse_minutes(value: Any) -> float:
     return minutes
 
 
+def _clock_time(clock: re.Match) -> tuple[int, int]:
+    """Return the 24-hour time in *clock*, raising ``ValueError`` if unclear."""
+    hour, half = int(clock["hour"]), (clock["half"] or "").lower()
+    day = (clock["day"] or "").lower()
+    if clock["sep"] == ":" and clock["minute"] is None:
+        raise ValueError("minutes are missing")
+    if not (clock["sep"] or half or day):
+        raise ValueError("a lone number is not a time")
+    if half:
+        if not 1 <= hour <= 12:
+            raise ValueError("not a 12-hour time")
+        hour = hour % 12 + (12 if half == "pm" else 0)
+    elif day in ("tonight", "ce soir") and 1 <= hour < 12:
+        hour += 12
+    return hour, int(clock["minute"] or 0)
+
+
 def _parse_at(value: str, zone_name: Optional[str]) -> datetime:
-    """Read ``HH:MM`` or an ISO date-time as the user's local time."""
+    """Read ``[day] HH:MM`` or an ISO date-time as the user's local time.
+
+    Days are taken by name because the model is unreliable at working out dates.
+    """
 
     def localize(moment: datetime) -> datetime:
         if moment.tzinfo is not None:
@@ -45,19 +83,26 @@ def _parse_at(value: str, zone_name: Optional[str]) -> datetime:
             moment = localize(datetime.fromisoformat(value.strip()))
         else:
             local_now = now.astimezone(ZoneInfo(zone_name) if zone_name else None)
-            today = local_now.replace(
-                hour=int(clock[1]),
-                minute=int(clock[2]),
+            day = (clock["day"] or "").lower()
+            hour, minute = _clock_time(clock)
+            first = local_now.replace(
+                hour=hour,
+                minute=minute,
                 second=0,
                 microsecond=0,
                 tzinfo=None,
             )
-            moment = localize(today)
-            if moment <= now:
-                moment = localize(today + timedelta(days=1))
+            if day in _TOMORROW:
+                first += timedelta(days=1)
+            elif day in _WEEKDAYS:
+                first += timedelta(days=(_WEEKDAYS[day] - first.weekday()) % 7)
+            moment = localize(first)
+            if moment <= now and day not in _TODAY:
+                moment = localize(first + timedelta(days=7 if day else 1))
     except ValueError:
         raise ValueError(
-            f"at must be HH:MM or YYYY-MM-DDTHH:MM, got {value!r}"
+            "at must be HH:MM, a day and HH:MM such as 'monday 17:00', "
+            f"or YYYY-MM-DDTHH:MM, got {value!r}"
         ) from None
     if moment <= now:
         raise ValueError(f"{value} is in the past")
@@ -97,8 +142,11 @@ class SetReminderTool(BaseTool):
                     "at": {
                         "type": "string",
                         "description": (
-                            "The user's local time: HH:MM for the next time the "
-                            "clock shows it, or YYYY-MM-DDTHH:MM for another day."
+                            "The user's local time. HH:MM for the next time the "
+                            "clock shows it, 'today HH:MM', 'tomorrow HH:MM', or "
+                            "a day name such as 'monday 17:00'. Do not work out the "
+                            "date yourself. Only when the user names a date, use "
+                            "YYYY-MM-DDTHH:MM."
                         ),
                     },
                     "repeat": {

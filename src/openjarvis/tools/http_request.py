@@ -10,6 +10,7 @@ from typing import Any
 
 import httpx
 
+from openjarvis.connectors.google_readonly import check_google_request
 from openjarvis.core.registry import ToolRegistry
 from openjarvis.core.types import ToolResult
 from openjarvis.security.ssrf import check_ssrf
@@ -225,6 +226,7 @@ class HttpRequestTool(BaseTool):
         # re-check seam stays patchable by callers' tests, with redirects
         # disabled so we control every hop ourselves.
         for _ in range(_MAX_REDIRECTS + 1):
+            check_google_request(current_method, current_url)
             response = httpx.request(
                 current_method,
                 current_url,

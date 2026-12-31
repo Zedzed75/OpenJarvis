@@ -205,3 +205,14 @@ class TestRunAgentPersonaWiring:
         seen = self._run("", "configured prompt")
         assert seen["system_prompt"] == ""
         assert seen["prompt_builder"] is None
+
+
+def test_named_tools_reuse_the_served_instances():
+    """A scheduled task naming a tool must get the configured one, or an MCP tool."""
+    from types import SimpleNamespace
+
+    from openjarvis.system.orchestrator import QueryOrchestrator
+
+    served = SimpleNamespace(spec=SimpleNamespace(name="my_mcp_tool"))
+    system = SimpleNamespace(tools=[served], memory_backend=None, config=None)
+    assert QueryOrchestrator(system)._build_tools(["my_mcp_tool"]) == [served]
