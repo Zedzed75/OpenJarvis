@@ -7,9 +7,11 @@ create, change, send or delete anything, whatever scopes a stored token carries.
 from __future__ import annotations
 
 from typing import NoReturn
-from urllib.parse import urlsplit
+
+import httpx
 
 _MAIL_DOMAINS = ("gmail.com", "googlemail.com", "google.com")
+_API_DOMAINS = ("googleapis.com", "googleusercontent.com", "google.com")
 
 
 class GoogleReadOnlyError(PermissionError):
@@ -33,9 +35,10 @@ def is_google_mail_host(host: str) -> bool:
 
 def check_google_request(method: str, url: str) -> None:
     """Refuse a request to a Google API that is not a plain read."""
-    host = urlsplit(url).hostname or ""
+    # The host as httpx will contact it: look-alike dots are already normalised.
+    host = httpx.URL(url).raw_host.decode("ascii")
     if method.upper() not in ("GET", "HEAD", "OPTIONS") and _within(
-        host, "googleapis.com"
+        host, *_API_DOMAINS
     ):
         refuse_google_write(f"send {method.upper()} to {host}")
 

@@ -111,19 +111,36 @@ class SchedulerStore:
         return [self._row_to_dict(r) for r in rows]
 
     def claim_run(
-        self, task_id: str, next_run: Optional[str], following: Optional[str]
+        self,
+        task_id: str,
+        next_run: Optional[str],
+        following: Optional[str],
+        delivered: Optional[Dict[str, str]] = None,
     ) -> bool:
         """Move a due task on to *following*, or complete it when that is ``None``.
 
         Returns ``False`` if the task is no longer active and due at *next_run*.
+        *delivered* (``result`` and ``at``) also logs a successful run in the same
+        transaction, so a reminder cannot be marked as done without being shown.
         """
-        cursor = self._conn.execute(
-            "UPDATE scheduled_tasks SET next_run = ?, status = ? "
-            "WHERE id = ? AND status = 'active' AND next_run = ?",
-            (following, "active" if following else "completed", task_id, next_run),
-        )
-        self._conn.commit()
-        return cursor.rowcount == 1
+        with self._conn:
+            cursor = self._conn.execute(
+                "UPDATE scheduled_tasks SET next_run = ?, status = ? "
+                "WHERE id = ? AND status = 'active' AND next_run = ?",
+                (following, "active" if following else "completed", task_id, next_run),
+            )
+            if cursor.rowcount != 1:
+                return False
+            if delivered is not None:
+                at = delivered["at"]
+                self._conn.execute(
+                    "UPDATE scheduled_tasks SET last_run = ? WHERE id = ?",
+                    (at, task_id),
+                )
+                self._conn.execute(
+                    _INSERT_LOG, (task_id, at, at, 1, delivered["result"], "")
+                )
+        return True
 
     def update_task(self, task: Dict[str, Any]) -> None:
         """Update an existing task (same as save_task — uses INSERT OR REPLACE)."""

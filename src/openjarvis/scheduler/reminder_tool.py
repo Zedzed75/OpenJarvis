@@ -23,10 +23,11 @@ _WEEKDAYS = {
     )
     for index, name in enumerate(names.split())
 }
-_TODAY = ("today", "tonight", "aujourd'hui", "ce soir")
+_TONIGHT = ("tonight", "ce soir")
+_TODAY = ("today", "aujourd'hui", *_TONIGHT)
 _TOMORROW = ("tomorrow", "demain")
 _CLOCK = re.compile(
-    rf"(?:(?:next|this|on)\s+)?"
+    rf"(?:(?:(?P<next>next)|this|on)\s+)?"
     rf"(?:(?P<day>{'|'.join((*_TODAY, *_TOMORROW, *_WEEKDAYS))})\s+)?"
     rf"(?:(?:at|à)\s+)?"
     rf"(?P<hour>\d{{1,2}})(?P<sep>[:h])?(?P<minute>(?<=[:h])\d{{2}})?"
@@ -58,8 +59,10 @@ def _clock_time(clock: re.Match) -> tuple[int, int]:
         if not 1 <= hour <= 12:
             raise ValueError("not a 12-hour time")
         hour = hour % 12 + (12 if half == "pm" else 0)
-    elif day in ("tonight", "ce soir") and 1 <= hour < 12:
+    elif day in _TONIGHT and 5 <= hour < 12:
         hour += 12
+    elif day in _TONIGHT and hour == 12:
+        hour = 0
     return hour, int(clock["minute"] or 0)
 
 
@@ -94,8 +97,11 @@ def _parse_at(value: str, zone_name: Optional[str]) -> datetime:
             )
             if day in _TOMORROW:
                 first += timedelta(days=1)
+            elif day in _TONIGHT and hour < 5 <= local_now.hour:
+                first += timedelta(days=1)  # after midnight
             elif day in _WEEKDAYS:
-                first += timedelta(days=(_WEEKDAYS[day] - first.weekday()) % 7)
+                ahead = (_WEEKDAYS[day] - first.weekday()) % 7
+                first += timedelta(days=ahead or (7 if clock["next"] else 0))
             moment = localize(first)
             if moment <= now and day not in _TODAY:
                 moment = localize(first + timedelta(days=7 if day else 1))
@@ -210,6 +216,7 @@ class SetReminderTool(BaseTool):
         task = self._scheduler.create_task(
             message,
             *schedule,
+            not_before=moment.replace(second=0, microsecond=0),
             metadata={"reminder": True, "timezone": zone_name or "local"},
         )
         first = datetime.fromisoformat(task.next_run).astimezone(local.tzinfo)

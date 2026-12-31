@@ -18,6 +18,7 @@ from openjarvis.prompt.time_context import (
     set_request_timezone,
 )
 from openjarvis.scheduler import reminder_tool
+from openjarvis.scheduler import store as store_module
 from openjarvis.scheduler.reminder_tool import SetReminderTool
 from openjarvis.scheduler.runtime import bind_scheduler_tools, build_task_scheduler
 from openjarvis.scheduler.scheduler import TaskScheduler
@@ -150,6 +151,11 @@ class TestSettingAReminder:
         assert (task.schedule_type, task.schedule_value) == ("cron", cron)
         assert next_run(scheduler).astimezone(ZoneInfo(PARIS)).hour == 8
 
+    @pytest.mark.parametrize("repeat", ["daily", "weekly"])
+    def test_repeating_starts_on_the_given_day(self, reminder, scheduler, repeat):
+        reminder.execute(message="Pills", at="2099-06-15T08:30", repeat=repeat)
+        assert next_run(scheduler).isoformat() == "2099-06-15T06:30:00+00:00"
+
     @pytest.mark.parametrize(
         "params",
         [
@@ -244,6 +250,16 @@ class TestFiring:
         )
         poll(scheduler)
         assert [call.args[0] for call in system.ask.call_args_list] == ["a"]
+
+    def test_a_reminder_is_not_lost_if_it_cannot_be_logged(self, store, monkeypatch):
+        scheduler = TaskScheduler(store)
+        scheduler.create_task("Call", "once", PAST, metadata={"reminder": True})
+        monkeypatch.setattr(store_module, "_INSERT_LOG", "INSERT INTO missing VALUES")
+        poll(scheduler)
+        assert scheduler.runs_after(0) == []
+        monkeypatch.undo()
+        poll(scheduler)
+        assert [run["result"] for run in scheduler.runs_after(0)] == ["Call"]
 
     def test_two_processes_do_not_run_a_task_twice(self, tmp_path):
         both = [TaskScheduler(SchedulerStore(tmp_path / "s.db")) for _ in range(2)]
@@ -374,6 +390,10 @@ class TestTimeZones:
             ("monday 17:00", "2099-06-15T15:00:00+00:00"),
             ("monday 09:00", "2099-06-22T07:00:00+00:00"),
             ("tuesday 09:00", "2099-06-16T07:00:00+00:00"),
+            ("next monday 17:00", "2099-06-22T15:00:00+00:00"),
+            ("tonight 8", "2099-06-15T18:00:00+00:00"),
+            ("tonight 12:00", "2099-06-15T22:00:00+00:00"),
+            ("tonight 1:30", "2099-06-15T23:30:00+00:00"),
         ],
     )
     def test_a_clock_time_is_today_unless_past(self, monkeypatch, at, expected):

@@ -10,7 +10,10 @@ from typing import Any
 
 import httpx
 
-from openjarvis.connectors.google_readonly import check_google_request
+from openjarvis.connectors.google_readonly import (
+    GoogleReadOnlyError,
+    check_google_request,
+)
 from openjarvis.core.registry import ToolRegistry
 from openjarvis.core.types import ToolResult
 from openjarvis.security.ssrf import check_ssrf
@@ -109,6 +112,12 @@ class HttpRequestTool(BaseTool):
                 content=f"SSRF protection blocked request: {ssrf_error}",
                 success=False,
             )
+
+        # Checked here too, because the native client below follows its own path.
+        try:
+            check_google_request(method, url)
+        except GoogleReadOnlyError as exc:
+            return ToolResult(tool_name="http_request", content=str(exc), success=False)
 
         headers = {
             k: os.path.expandvars(v) if isinstance(v, str) else v

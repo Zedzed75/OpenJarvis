@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 from typing import Iterable, Iterator, List, Union
 
@@ -67,7 +68,17 @@ def is_sensitive_file(path: Union[str, Path]) -> bool:
 
 def _is_connector_credential(path: Path) -> bool:
     """Tokens of connected accounts are for the connectors only, never for tools."""
-    return path.is_relative_to(get_config_dir() / "connectors")
+    folder = get_config_dir() / "connectors"
+    if path.is_relative_to(folder):
+        return True
+    # Windows spells one path several ways, for example with a UNC share.
+    for parent in path.parents:
+        try:
+            if os.path.samefile(parent, folder):
+                return True
+        except OSError:
+            continue
+    return False
 
 
 def _paths_for_policy(path: Path) -> Iterator[Path]:

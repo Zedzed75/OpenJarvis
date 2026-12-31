@@ -82,8 +82,19 @@ function useResearchCorpusSync(enabled: boolean): {
   return state;
 }
 
+// Words dictated just before leaving the chat page, for the next visit.
+let unsentDictation = '';
+
 export function InputArea() {
-  const [input, setInput] = useState('');
+  const [input, setInput] = useState(() => unsentDictation);
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    unsentDictation = '';
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const abortRef = useRef<AbortController | null>(null);
   const spokenRepliesOffered = useRef(false);
@@ -135,7 +146,9 @@ export function InputArea() {
     prevModelRef.current = selectedModel;
   }, [selectedModel, streamState.isStreaming, resetStream]);
 
-  const micDisabled = !speechEnabled || !speechAvailable || streamState.isStreaming;
+  // A recording can always be stopped, whatever else happens meanwhile.
+  const micDisabled = speechState !== 'recording'
+    && (!speechEnabled || !speechAvailable || streamState.isStreaming);
   const micReason: 'not-enabled' | 'no-backend' | 'streaming' | undefined =
     !speechEnabled ? 'not-enabled'
     : !speechAvailable ? 'no-backend'
@@ -167,6 +180,10 @@ export function InputArea() {
   const sendMessage = useCallback(async (dictated?: string) => {
     const content = (dictated ?? input).trim();
     if (!content || streamState.isStreaming || modelLoading) return;
+    if (speechState === 'recording') {
+      toast('Stop the microphone first.');
+      return;
+    }
     if (!selectedModel) {
       toast.error('Pick a model first (⌘K)');
       return;
@@ -529,6 +546,7 @@ export function InputArea() {
     selectedModel,
     streamState.isStreaming,
     modelLoading,
+    speechState,
     createConversation,
     addMessage,
     updateLastAssistant,
@@ -539,7 +557,7 @@ export function InputArea() {
     maxTokens,
   ]);
 
-  // Transcription takes seconds. By then another chat or reply may be active, so
+  // Transcription takes seconds. By then a typed message may be streaming, so
   // dictation must send with the current state, not the one at the click.
   const latestSendRef = useRef(sendMessage);
   useEffect(() => {
@@ -567,6 +585,7 @@ export function InputArea() {
       await startRecording();
       return;
     }
+    const chatAtStop = useAppStore.getState().activeId;
     let heard: { text: string; microphone: string };
     try {
       heard = await stopRecording();
@@ -583,10 +602,15 @@ export function InputArea() {
       toast.error(outcome.message, { duration: 10000 });
       return;
     }
+    if (!mountedRef.current) {
+      unsentDictation = outcome.text;
+      return;
+    }
     // Shown even when sending, so the words survive if no model is selected.
     setInput(outcome.text);
-    if (outcome.kind === 'send') await latestSendRef.current(outcome.text);
-    else void offerSpokenReplies();
+    const sameChat = useAppStore.getState().activeId === chatAtStop;
+    if (outcome.kind === 'send' && sameChat) await latestSendRef.current(outcome.text);
+    else if (outcome.kind === 'insert') void offerSpokenReplies();
   };
 
   const handleKeyDown = (e: React.KeyboardEvent) => {
@@ -649,7 +673,7 @@ export function InputArea() {
           style={{ color: 'var(--color-text)', maxHeight: '200px' }}
           disabled={streamState.isStreaming || modelLoading}
         />
-        {isCurrentChatStreaming ? (
+        {isCurrentChatStreaming && speechState !== 'recording' ? (
           <button
             onClick={stopStreaming}
             className="p-2 rounded-xl transition-colors shrink-0 cursor-pointer"

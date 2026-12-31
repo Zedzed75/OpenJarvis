@@ -14,6 +14,7 @@ export function useSpeech() {
   const mediaRecorderRef = useRef<MediaRecorder | null>(null);
   const chunksRef = useRef<Blob[]>([]);
   const streamRef = useRef<MediaStream | null>(null);
+  const microphoneRef = useRef('');
   const startingRef = useRef(false);
   const mountedRef = useRef(true);
 
@@ -57,6 +58,7 @@ export function useSpeech() {
         return;
       }
       microphoneOpen = true;
+      microphoneRef.current = stream.getAudioTracks()[0]?.label ?? '';
 
       const recorder = new MediaRecorder(stream);
       chunksRef.current = [];
@@ -64,6 +66,10 @@ export function useSpeech() {
       recorder.ondataavailable = (e) => {
         if (e.data.size > 0) chunksRef.current.push(e.data);
       };
+
+      // Runs when the microphone is unplugged. What was said is kept, and the
+      // next click transcribes it.
+      recorder.onstop = closeMicrophone;
 
       recorder.start();
       mediaRecorderRef.current = recorder;
@@ -80,18 +86,16 @@ export function useSpeech() {
   const stopRecording = useCallback(async (): Promise<{ text: string; microphone: string }> => {
     return new Promise((resolve, reject) => {
       const recorder = mediaRecorderRef.current;
-      if (!recorder || recorder.state !== 'recording') {
+      if (!recorder) {
         reject(new Error('Not recording'));
         return;
       }
+      mediaRecorderRef.current = null;
 
-      recorder.onstop = async () => {
+      const finish = async () => {
         setState('transcribing');
-
-        const microphone = streamRef.current?.getAudioTracks()[0]?.label ?? '';
-
-        // Stop all audio tracks
         closeMicrophone();
+        const microphone = microphoneRef.current;
 
         const blob = new Blob(chunksRef.current, { type: recorder.mimeType || 'audio/webm' });
         chunksRef.current = [];
@@ -113,7 +117,12 @@ export function useSpeech() {
         }
       };
 
-      recorder.stop();
+      if (recorder.state === 'inactive') {
+        void finish();
+      } else {
+        recorder.onstop = finish;
+        recorder.stop();
+      }
     });
   }, [closeMicrophone]);
 

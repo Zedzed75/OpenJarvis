@@ -174,7 +174,10 @@ class TaskScheduler:
         schedule_value: str,
         **kwargs: Any,
     ) -> ScheduledTask:
-        """Create and persist a new scheduled task."""
+        """Create and persist a new scheduled task.
+
+        ``not_before`` (an aware datetime) is the earliest first run of a cron task.
+        """
         task = ScheduledTask(
             id=uuid.uuid4().hex[:16],
             prompt=prompt,
@@ -185,7 +188,7 @@ class TaskScheduler:
             context_mode=kwargs.get("context_mode", "isolated"),
             metadata=kwargs.get("metadata", {}),
         )
-        task.next_run = self._compute_next_run(task)
+        task.next_run = self._compute_next_run(task, kwargs.get("not_before"))
         with self._lock:
             self._store.save_task(task.to_dict())
         return task
@@ -253,7 +256,11 @@ class TaskScheduler:
             if _is_reminder(task) != reminders:
                 continue
             try:
-                if self._claim(task):
+                if not self._claim(task):
+                    continue
+                if reminders:
+                    self._publish_reminder(task)
+                else:
                     self._execute_task(task)
             except Exception:
                 logger.exception("Could not run task %s", task.id)
@@ -263,12 +270,28 @@ class TaskScheduler:
 
         Returns ``False`` if the task was paused, cancelled or taken meanwhile. A
         prompt interrupted by a shutdown is not repeated: it may have acted already.
+        Claiming a reminder also delivers it, which is just logging its text.
         """
         following = None
         if task.schedule_type != "once":
             following = self._compute_next_run(task)
+        delivered = None
+        if _is_reminder(task):
+            delivered = {"result": task.prompt, "at": _now_iso()}
         with self._lock:
-            return self._store.claim_run(task.id, task.next_run, following)
+            return self._store.claim_run(task.id, task.next_run, following, delivered)
+
+    def _publish_reminder(self, task: ScheduledTask) -> None:
+        if self._bus is not None:
+            self._bus.publish(
+                SCHEDULER_TASK_END,
+                {
+                    "task_id": task.id,
+                    "success": True,
+                    "result": task.prompt,
+                    "error": "",
+                },
+            )
 
     def _normalize_stored_times(self) -> None:
         """Convert one-time tasks saved by older versions, which kept any offset."""
@@ -300,9 +323,7 @@ class TaskScheduler:
         error_text = ""
 
         try:
-            if _is_reminder(task):
-                result_text = task.prompt
-            elif self._system is not None:
+            if self._system is not None:
                 raw_tools = (
                     task.tools
                     if isinstance(task.tools, list)
@@ -363,7 +384,9 @@ class TaskScheduler:
                 },
             )
 
-    def _compute_next_run(self, task: ScheduledTask) -> Optional[str]:
+    def _compute_next_run(
+        self, task: ScheduledTask, not_before: Optional[datetime] = None
+    ) -> Optional[str]:
         """Compute the next run time for a task.
 
         Returns an ISO 8601 string, or ``None`` if the task should not run again.
@@ -385,6 +408,8 @@ class TaskScheduler:
 
         if task.schedule_type == "cron":
             timezone_name = str((task.metadata or {}).get("timezone") or "") or None
+            if not_before is not None:
+                now = max(now, not_before - timedelta(seconds=1))
             return self._compute_next_cron(task.schedule_value, now, timezone_name)
 
         return None
