@@ -24,6 +24,7 @@ from openjarvis.core.events import EventBus
 from openjarvis.core.registry import AgentRegistry
 from openjarvis.core.types import Message, Role, ToolCall, ToolResult
 from openjarvis.engine._stubs import InferenceEngine
+from openjarvis.prompt.user_text import user_text_for_tools
 from openjarvis.tools._stubs import BaseTool
 
 logger = logging.getLogger(__name__)
@@ -130,9 +131,10 @@ class OrchestratorAgent(ToolUsingAgent):
         context: Optional[AgentContext] = None,
         **kwargs: Any,
     ) -> AgentResult:
-        if self._mode == "structured":
-            return self._run_structured(input, context, **kwargs)
-        return self._run_function_calling(input, context, **kwargs)
+        with user_text_for_tools(input, context):
+            if self._mode == "structured":
+                return self._run_structured(input, context, **kwargs)
+            return self._run_function_calling(input, context, **kwargs)
 
     # ------------------------------------------------------------------
     # Governance hook

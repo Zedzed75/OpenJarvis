@@ -12,11 +12,13 @@ from zoneinfo import ZoneInfo
 
 import pytest
 
-from openjarvis.core.types import ToolCall
+from openjarvis.agents._stubs import AgentContext
+from openjarvis.core.types import Conversation, Message, Role, ToolCall
 from openjarvis.prompt.time_context import (
     reset_request_timezone,
     set_request_timezone,
 )
+from openjarvis.prompt.user_text import user_text_for_tools
 from openjarvis.scheduler import reminder_tool
 from openjarvis.scheduler import store as store_module
 from openjarvis.scheduler.reminder_tool import SetReminderTool
@@ -122,6 +124,113 @@ class TestSettingAReminder:
     def test_tonight_is_the_evening(self, at):
         clock = reminder_tool._CLOCK.fullmatch(at)
         assert reminder_tool._clock_time(clock) == (20, 0)
+
+    @pytest.mark.parametrize(
+        ("params", "expected"),
+        [
+            ({"at": "2099-06-15T10:00", "minutes_before": 15}, "07:45"),
+            ({"at": "2099-06-15T10:00", "minutes_before": "60"}, "07:00"),
+            ({"at": "2099-06-15T10:00", "minutes_before": 0}, "08:00"),
+        ],
+    )
+    def test_ahead_of_an_event(self, reminder, scheduler, params, expected):
+        assert reminder.execute(message="Meeting", **params).success
+        assert next_run(scheduler).strftime("%H:%M") == expected
+
+    @pytest.mark.parametrize("said", ["Remind me Wednesday at 10", "on Monday at 9"])
+    def test_a_lone_day_is_set_once(self, reminder, scheduler, said):
+        with user_text_for_tools(said):
+            result = reminder.execute(
+                message="Water", at="monday 9:00", repeat="weekly"
+            )
+        (task,) = scheduler.list_tasks()
+        assert task.schedule_type == "once"
+        assert result.success and "one time only" in result.content
+
+    @pytest.mark.parametrize(
+        "said",
+        [
+            "every day at 8",
+            "everyday at 8",
+            "daily at 8",
+            "Mondays at 8",
+            "once a day at 8",
+            "Monday to Friday at 8",
+            "on weekends at 8",
+            "nightly",
+            "tous les jours à 8h",
+            "tous  les\njours à 8h",
+            "tout les jours à 8h",
+            "une fois par jour",
+            "du lundi au vendredi à 8h",
+        ],
+    )
+    def test_words_that_ask_for_repeating(self, reminder, scheduler, said):
+        with user_text_for_tools(said):
+            reminder.execute(message="Pills", at="8", repeat="daily")
+        (task,) = scheduler.list_tasks()
+        assert task.schedule_value == "0 8 * * *"
+
+    def test_the_repeat_may_come_from_an_earlier_message(self, reminder, scheduler):
+        talk = Conversation()
+        talk.add(Message(role=Role.USER, content="Remind me every Monday to run"))
+        talk.add(Message(role=Role.ASSISTANT, content="At what time?"))
+        with user_text_for_tools("At 10", AgentContext(conversation=talk)):
+            assert reminder.execute(message="Run", at="monday 10:00", repeat="weekly")
+        assert len(scheduler.list_tasks()) == 1
+
+    def test_a_made_up_delay_is_refused(self, reminder, scheduler):
+        with user_text_for_tools("Remind me to buy milk"):
+            result = reminder.execute(message="Buy milk", in_minutes=10)
+        assert "Ask them" in result.content
+        assert scheduler.list_tasks() == []
+
+    @pytest.mark.parametrize(
+        "said",
+        [
+            "in 5 min",
+            "in half an hour",
+            "in sixty seconds",
+            "a bit later",
+            "at noon",
+            "tonight",
+            "dans une heure",
+            "dans quelques instants",
+            "ce soir",
+            "demain",
+        ],
+    )
+    def test_a_delay_the_user_gave_is_accepted(self, reminder, scheduler, said):
+        with user_text_for_tools(f"Remind me {said} to buy milk"):
+            assert reminder.execute(message="Buy milk", in_minutes=30).success
+
+    def test_repeating_ahead_of_an_event(self, reminder, scheduler):
+        reminder.execute(
+            message="Class",
+            at="2099-06-16T00:10",
+            minutes_before=20,
+            repeat="weekly",
+        )
+        (task,) = scheduler.list_tasks()
+        assert task.schedule_value == "50 23 * * 1"
+
+    @pytest.mark.parametrize(
+        "params",
+        [
+            {"in_minutes": 5, "minutes_before": 5},
+            {"at": "2099-06-16T10:00", "minutes_before": -5},
+            {"at": "2099-06-16T10:00", "minutes_before": 2_000_000_000},
+            {
+                "at": "2099-06-16T00:10",
+                "minutes_before": 20,
+                "repeat": "weekdays",
+                "repeat_words": "every",
+            },
+        ],
+    )
+    def test_bad_lead_times_store_nothing(self, reminder, scheduler, params):
+        assert not reminder.execute(message="Meeting", **params).success
+        assert scheduler.list_tasks() == []
 
     def test_tomorrow(self, reminder, scheduler):
         reminder.execute(message="Vet", at="tomorrow 09:00")

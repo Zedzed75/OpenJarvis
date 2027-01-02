@@ -290,7 +290,6 @@ DEFAULT_TOOL_CAPABILITIES: Dict[str, List[str]] = {
     "pause_scheduled_task": [Capability.SCHEDULE_CREATE],
     "pdf_extract": [Capability.FILE_READ],
     "queue_action": [Capability.MEMORY_WRITE],
-    "record_decision": [Capability.SYSTEM_ADMIN, Capability.MEMORY_WRITE],
     "repl": [Capability.CODE_EXECUTE],
     "resume_scheduled_task": [Capability.SCHEDULE_CREATE],
     "retrieval": [Capability.MEMORY_READ],

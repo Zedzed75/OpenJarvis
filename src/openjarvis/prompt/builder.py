@@ -34,7 +34,11 @@ class SystemPromptBuilder:
         skill_catalog_xml: Optional[str] = None,
         skill_few_shot: Optional[List[str]] = None,
         skill_few_shot_examples: Optional[List[str]] = None,
+        reload_changed_files: bool = False,
     ) -> None:
+        """``reload_changed_files`` rebuilds the frozen prefix when SOUL.md,
+        MEMORY.md or USER.md changes, for processes that outlive a conversation.
+        """
         self._agent_template = agent_template
         _mf = memory_files_config or MemoryFilesConfig()
         self._mf_config = self._resolve_persona(_mf)
@@ -50,8 +54,30 @@ class SystemPromptBuilder:
             self._skill_few_shot = list(skill_few_shot or [])
         self._frozen_prefix: Optional[str] = None
         self._frozen_sections: Optional[list[PromptSection]] = None
+        self._reload_changed_files = reload_changed_files
+        self._file_versions = self._read_file_versions()
+
+    def _read_file_versions(self) -> list[Optional[Tuple[int, int]]]:
+        versions: list[Optional[Tuple[int, int]]] = []
+        mf = self._mf_config
+        for path in (mf.soul_path, mf.memory_path, mf.user_path):
+            try:
+                stat = Path(path).expanduser().stat()
+                versions.append((stat.st_mtime_ns, stat.st_size))
+            except OSError:
+                versions.append(None)
+        return versions
+
+    def _drop_outdated_prefix(self) -> None:
+        if not self._reload_changed_files:
+            return
+        versions = self._read_file_versions()
+        if versions != self._file_versions:
+            self._file_versions = versions
+            self._frozen_prefix = self._frozen_sections = None
 
     def build(self) -> str:
+        self._drop_outdated_prefix()
         if self._frozen_prefix is None:
             self._frozen_prefix = self._build_frozen_prefix()
         parts = [self._frozen_prefix]
@@ -77,6 +103,7 @@ class SystemPromptBuilder:
 
     def sections(self) -> list[PromptSection]:
         """Return prompt sections with lightweight cache/debug metadata."""
+        self._drop_outdated_prefix()
         sections = [*self._get_frozen_sections()]
         time_section = self.current_time_section()
         if time_section:

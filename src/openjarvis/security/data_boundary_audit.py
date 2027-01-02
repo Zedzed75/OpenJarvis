@@ -284,7 +284,6 @@ LOCAL_ACCESS_TOOLS = {
     "memory_store",
     "pdf_extract",
     "queue_action",
-    "record_decision",
     "repl",
     "retrieval",
     "shell_exec",

@@ -102,6 +102,29 @@ def test_frozen_prefix_stability(memory_dir: Path):
     assert first == second
 
 
+def test_changed_files_are_reloaded_on_request(memory_dir: Path):
+    from openjarvis.prompt.builder import SystemPromptBuilder
+
+    builder = SystemPromptBuilder(
+        agent_template="You are Jarvis.",
+        memory_files_config=MemoryFilesConfig(
+            soul_path=str(memory_dir / "SOUL.md"),
+            memory_path=str(memory_dir / "MEMORY.md"),
+            user_path=str(memory_dir / "missing.md"),
+        ),
+        system_prompt_config=SystemPromptConfig(include_current_time=False),
+        reload_changed_files=True,
+    )
+    first = builder.build()
+    assert builder.build() is not None and builder.build() == first
+    (memory_dir / "MEMORY.md").write_text("- The cat is called Chewie")
+    assert "Chewie" in builder.build()
+    (memory_dir / "missing.md").write_text("Prefers tea")
+    assert "Prefers tea" in builder.build()
+    (memory_dir / "MEMORY.md").unlink()
+    assert "Chewie" not in "".join(s.content for s in builder.sections())
+
+
 def test_char_limit_truncation(memory_dir: Path):
     from openjarvis.prompt.builder import SystemPromptBuilder
 

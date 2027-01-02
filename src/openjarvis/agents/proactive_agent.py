@@ -8,7 +8,7 @@ Lifecycle per run
 2. Collect overnight data from connected sources via ``digest_collect``.
 3. Use the LLM to classify each item and propose actions with a tier + permission key.
 4. For each proposed action:
-   - TRIVIAL tier          → queue + immediately approve
+   - Any other tier, TRIVIAL included → queue and ask the user
    - Known always_approve  → queue + immediately approve
    - Known always_deny     → skip silently
    - Everything else       → queue as pending, notify user
@@ -52,10 +52,13 @@ from openjarvis.tools.approval_store import (
     DECISION_ALWAYS_DENY,
     STATUS_APPROVED,
     TIER_MEDIUM,
-    TIER_TRIVIAL,
     ApprovalStore,
 )
-from openjarvis.tools.proactive_tools import get_store
+from openjarvis.tools.proactive_tools import (
+    describe_action,
+    get_store,
+    permission_key_for,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -315,7 +318,6 @@ class ProactiveAgent(ToolUsingAgent):
             ExecutePendingActionsTool,
             GetPendingActionsTool,
             QueueActionTool,
-            RecordDecisionTool,
         )
 
         proactive_tools = [
@@ -325,7 +327,6 @@ class ProactiveAgent(ToolUsingAgent):
             CheckPermissionTool(store=store),
             QueueActionTool(store=store),
             GetPendingActionsTool(store=store),
-            RecordDecisionTool(store=store),
         ]
 
         # Merge with any tools passed by the caller
@@ -445,9 +446,11 @@ class ProactiveAgent(ToolUsingAgent):
         for item in proposed:
             action_type = item.get("action_type", "")
             tier = item.get("tier", TIER_MEDIUM)
-            permission_key = item.get("permission_key", f"{action_type}:default")
             description = item.get("description", "")
             payload = item.get("payload", {})
+            permission_key = permission_key_for(
+                action_type, payload, item.get("permission_key")
+            )
 
             if not action_type or action_type == "no_action":
                 continue
@@ -466,9 +469,9 @@ class ProactiveAgent(ToolUsingAgent):
                 tier=tier,
             )
 
-            if tier == TIER_TRIVIAL or (
-                rule and rule.decision == DECISION_ALWAYS_APPROVE
-            ):
+            # Every action changes something, and the model that picks the tier has
+            # read other people's messages. Only the user's own rule skips asking.
+            if rule and rule.decision == DECISION_ALWAYS_APPROVE:
                 store.update_status(action.id, STATUS_APPROVED)
                 auto_approve_ids.append(action.id)
             else:
@@ -543,7 +546,9 @@ class ProactiveAgent(ToolUsingAgent):
                     "medium": "medium",
                     "high": "HIGH",
                 }.get(action.tier, action.tier)
-                lines.append(f"  [{action.id}] ({tier_label}) {action.description}")
+                lines.append(
+                    f"  [{action.id}] ({tier_label}) {describe_action(action)}"
+                )
             lines.append("")
             lines.append(
                 "Reply with: '{id} yes/no' to decide. "

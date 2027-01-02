@@ -58,6 +58,36 @@ def get_store() -> ApprovalStore:
     return _store
 
 
+def permission_key_for(action_type: str, payload: Any, proposed: Any) -> str:
+    """Name what a saved permission covers, from the action itself.
+
+    The model's own key is not trusted for a contact: it could name an approved
+    person while the message goes to somebody else.
+    """
+    contact = payload.get("contact") if isinstance(payload, dict) else None
+    if contact:
+        return f"{action_type}:contact:{str(contact).strip()}"
+    if isinstance(proposed, str) and proposed.startswith(f"{action_type}:"):
+        return proposed
+    return f"{action_type}:default"
+
+
+def describe_action(action: PendingAction) -> str:
+    """Say what *action* really does, next to the model's own description.
+
+    The user decides on this text, and a message being read could have shaped the
+    description.
+    """
+    payload = action.payload if isinstance(action.payload, dict) else {}
+    details = [
+        f"{label}: {' '.join(str(payload[key]).split())}"
+        for label, key in (("to", "contact"), ("text", "body"))
+        if payload.get(key)
+    ]
+    summary = f"{action.action_type}: {action.description}"
+    return f"{summary} ({'; '.join(details)})" if details else summary
+
+
 # ---------------------------------------------------------------------------
 # check_permission
 # ---------------------------------------------------------------------------
@@ -186,7 +216,11 @@ class QueueActionTool(BaseTool):
             action_type=params["action_type"],
             description=params["description"],
             payload=params.get("payload", {}),
-            permission_key=params["permission_key"],
+            permission_key=permission_key_for(
+                params["action_type"],
+                params.get("payload", {}),
+                params["permission_key"],
+            ),
             tier=params["tier"],
         )
         return ToolResult(
@@ -244,103 +278,13 @@ class GetPendingActionsTool(BaseTool):
 
 
 # ---------------------------------------------------------------------------
-# record_decision
-# ---------------------------------------------------------------------------
-
-
-@ToolRegistry.register("record_decision")
-class RecordDecisionTool(BaseTool):
-    """Record a user approval or denial for a queued action."""
-
-    tool_id = "record_decision"
-
-    def __init__(self, store: Optional[ApprovalStore] = None) -> None:
-        self._store = store
-
-    @property
-    def spec(self) -> ToolSpec:
-        return ToolSpec(
-            name="record_decision",
-            description=(
-                "Record the user's approval or denial for a pending action. "
-                "Set remember=true to save the decision to permission memory so "
-                "the same pattern is handled automatically in future."
-            ),
-            parameters={
-                "type": "object",
-                "properties": {
-                    "action_id": {
-                        "type": "string",
-                        "description": "The action_id returned by queue_action.",
-                    },
-                    "approved": {
-                        "type": "boolean",
-                        "description": "True to approve, false to deny.",
-                    },
-                    "remember": {
-                        "type": "boolean",
-                        "description": "Save decision to permission memory for this pattern.",
-                    },
-                    "notes": {
-                        "type": "string",
-                        "description": "Optional note to store alongside the permission rule.",
-                    },
-                },
-                "required": ["action_id", "approved"],
-            },
-            category="proactive",
-        )
-
-    def execute(self, **params: Any) -> ToolResult:
-        store = self._store or get_store()
-        action_id = params["action_id"]
-        approved = bool(params.get("approved", False))
-        remember = bool(params.get("remember", False))
-        notes = params.get("notes", "")
-
-        action = store.get_action(action_id)
-        if action is None:
-            return ToolResult(
-                tool_name=self.spec.name,
-                success=False,
-                content=f"Action not found: {action_id}",
-            )
-
-        new_status = STATUS_APPROVED if approved else STATUS_DENIED
-        store.update_status(action_id, new_status)
-
-        if remember:
-            decision = DECISION_ALWAYS_APPROVE if approved else DECISION_ALWAYS_DENY
-            store.set_permission(
-                action.permission_key,
-                decision,
-                approved=approved,
-                notes=notes,
-            )
-
-        msg = f"Action {action_id} {'approved' if approved else 'denied'}."
-        if remember:
-            msg += f" Permission '{action.permission_key}' saved as {decision}."
-        return ToolResult(
-            tool_name=self.spec.name,
-            success=True,
-            content=msg,
-            metadata={
-                "action_id": action_id,
-                "approved": approved,
-                "remembered": remember,
-            },
-        )
-
-
-# ---------------------------------------------------------------------------
 # execute_pending_actions
 # ---------------------------------------------------------------------------
 
 
 @ToolRegistry.register("execute_pending_actions")
 class ExecutePendingActionsTool(BaseTool):
-    """Execute all approved (or trivial) actions and return a summary."""
+    """Execute all approved actions and return a summary."""
 
     tool_id = "execute_pending_actions"
 
@@ -393,7 +337,7 @@ class ExecutePendingActionsTool(BaseTool):
                 {
                     "id": action.id,
                     "action_type": action.action_type,
-                    "description": action.description,
+                    "description": describe_action(action),
                     "success": success,
                     "message": message,
                 }
@@ -586,13 +530,14 @@ def parse_approval_response(
             for action in pending:
                 new_status = STATUS_APPROVED if approved else STATUS_DENIED
                 s.update_status(action.id, new_status)
-                if always and action.tier in (TIER_LOW, TIER_MEDIUM):
+                remember = always and action.tier != TIER_HIGH
+                if remember:
                     decision = (
                         DECISION_ALWAYS_APPROVE if approved else DECISION_ALWAYS_DENY
                     )
                     s.set_permission(action.permission_key, decision, approved=approved)
                 processed.append(
-                    {"id": action.id, "approved": approved, "remembered": always}
+                    {"id": action.id, "approved": approved, "remembered": remember}
                 )
         else:
             action = s.get_action(target)
@@ -600,7 +545,7 @@ def parse_approval_response(
                 continue
             new_status = STATUS_APPROVED if approved else STATUS_DENIED
             s.update_status(target, new_status)
-            remember = always and action.tier in (TIER_LOW, TIER_MEDIUM)
+            remember = always and action.tier != TIER_HIGH
             if remember:
                 decision = DECISION_ALWAYS_APPROVE if approved else DECISION_ALWAYS_DENY
                 s.set_permission(action.permission_key, decision, approved=approved)
@@ -616,7 +561,6 @@ __all__ = [
     "ExecutePendingActionsTool",
     "GetPendingActionsTool",
     "QueueActionTool",
-    "RecordDecisionTool",
     "get_store",
     "parse_approval_response",
 ]
