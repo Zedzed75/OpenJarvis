@@ -515,6 +515,7 @@ def serve(
                         agent_template=config.agent.default_system_prompt or "",
                         memory_files_config=config.memory_files,
                         system_prompt_config=config.system_prompt,
+                        reload_changed_files=True,
                     )
 
                 agent = agent_cls(engine, model_name, **agent_kwargs)

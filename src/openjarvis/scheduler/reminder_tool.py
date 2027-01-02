@@ -11,6 +11,7 @@ from zoneinfo import ZoneInfo
 from openjarvis.core.registry import ToolRegistry
 from openjarvis.core.types import ToolResult
 from openjarvis.prompt.time_context import resolve_timezone
+from openjarvis.prompt.user_text import recent_user_text
 from openjarvis.tools._stubs import BaseTool, ToolSpec
 
 _REPEAT_DAYS = {"daily": "*", "weekdays": "1-5", "weekly": None}
@@ -34,26 +35,40 @@ _CLOCK = re.compile(
     rf"\s*(?P<half>am|pm)?",
     re.IGNORECASE,
 )
+# Checked against what the user wrote: the model takes a lone day name for a weekly
+# reminder, and makes up a delay when no time was given.
+_REPEAT_WORDS = re.compile(
+    r"\b(?:every|each|daily|weekly|weekdays|always|(?:mon|tues|wednes|thurs|fri|"
+    r"satur|sun)days|chaque|tou(?:s|tes) les|quotidien\w*|hebdomadaire\w*)\b",
+    re.IGNORECASE,
+)
+_DELAY_WORDS = re.compile(
+    r"\d|\b(?:an?|one|two|three|four|five|six|seven|eight|nine|ten|fifteen|twenty|"
+    r"thirty|forty|few|half|quarter|soon|later|minutes?|hours?|une?|deux|trois|"
+    r"quatre|cinq|sept|huit|neuf|dix|quinze|vingt|trente|demi\w*|quart|bient[oô]t|"
+    r"tard|heures?)\b",
+    re.IGNORECASE,
+)
 _MAX_MINUTES = 5 * 366 * 24 * 60
 
 
-def _parse_minutes(value: Any) -> float:
+def _parse_minutes(value: Any, name: str = "in_minutes") -> float:
     try:
         minutes = float(value)
     except (TypeError, ValueError):
-        raise ValueError(f"in_minutes must be a number, got {value!r}") from None
+        raise ValueError(f"{name} must be a number, got {value!r}") from None
     if not math.isfinite(minutes) or not 0 < minutes <= _MAX_MINUTES:
-        raise ValueError("in_minutes must be greater than 0 and within 5 years")
+        raise ValueError(f"{name} must be greater than 0 and within 5 years")
     return minutes
 
 
-def _clock_time(clock: re.Match) -> tuple[int, int]:
+def _clock_time(clock: re.Match, lone_hour: bool = False) -> tuple[int, int]:
     """Return the 24-hour time in *clock*, raising ``ValueError`` if unclear."""
     hour, half = int(clock["hour"]), (clock["half"] or "").lower()
     day = (clock["day"] or "").lower()
     if clock["sep"] == ":" and clock["minute"] is None:
         raise ValueError("minutes are missing")
-    if not (clock["sep"] or half or day):
+    if not (clock["sep"] or half or day or lone_hour):
         raise ValueError("a lone number is not a time")
     if half:
         if not 1 <= hour <= 12:
@@ -66,10 +81,13 @@ def _clock_time(clock: re.Match) -> tuple[int, int]:
     return hour, int(clock["minute"] or 0)
 
 
-def _parse_at(value: str, zone_name: Optional[str]) -> datetime:
+def _parse_at(
+    value: str, zone_name: Optional[str], lone_hour: bool = False
+) -> datetime:
     """Read ``[day] HH:MM`` or an ISO date-time as the user's local time.
 
     Days are taken by name because the model is unreliable at working out dates.
+    *lone_hour* accepts "8" for 08:00.
     """
 
     def localize(moment: datetime) -> datetime:
@@ -87,7 +105,7 @@ def _parse_at(value: str, zone_name: Optional[str]) -> datetime:
         else:
             local_now = now.astimezone(ZoneInfo(zone_name) if zone_name else None)
             day = (clock["day"] or "").lower()
-            hour, minute = _clock_time(clock)
+            hour, minute = _clock_time(clock, lone_hour)
             first = local_now.replace(
                 hour=hour,
                 minute=minute,
@@ -113,6 +131,10 @@ def _parse_at(value: str, zone_name: Optional[str]) -> datetime:
     if moment <= now:
         raise ValueError(f"{value} is in the past")
     return moment
+
+
+class _NotRepeatingError(ValueError):
+    """``repeat`` was given, but the user did not ask for it."""
 
 
 @ToolRegistry.register("set_reminder")
@@ -143,8 +165,16 @@ class SetReminderTool(BaseTool):
                         "type": "number",
                         "description": (
                             "Minutes from now, for 'in 10 minutes' or 'in 2 hours'. "
-                            "Not for '15 minutes before' an event: subtract that "
-                            "from the event's time and give at."
+                            "Not for '15 minutes before' an event: give at and "
+                            "minutes_before."
+                        ),
+                    },
+                    "minutes_before": {
+                        "type": "number",
+                        "description": (
+                            "Only for a reminder ahead of an event, such as '15 "
+                            "minutes before my meeting'. at is then the time of "
+                            "the event itself, without subtracting anything."
                         ),
                     },
                     "at": {
@@ -162,8 +192,9 @@ class SetReminderTool(BaseTool):
                         "type": "string",
                         "enum": sorted(_REPEAT_DAYS),
                         "description": (
-                            "Only for a repeating reminder. Needs at. "
-                            "Omit for a one-time reminder."
+                            "Only when the user says every, each, daily or weekly. "
+                            "'on Wednesday' and 'next Wednesday' are one time: "
+                            "omit repeat. Needs at."
                         ),
                     },
                 },
@@ -175,6 +206,15 @@ class SetReminderTool(BaseTool):
     def execute(self, **params: Any) -> ToolResult:
         try:
             content = self._set(params)
+        except _NotRepeatingError:
+            return ToolResult(
+                tool_name="set_reminder",
+                content=(
+                    "Not set yet: the user did not ask for a repeating reminder. "
+                    "Call set_reminder again now, without repeat."
+                ),
+                success=False,
+            )
         except Exception as exc:
             return ToolResult(
                 tool_name="set_reminder",
@@ -188,6 +228,8 @@ class SetReminderTool(BaseTool):
             raise RuntimeError("the scheduler is not running")
         message = str(params.get("message") or "").strip()
         minutes = params.get("in_minutes")
+        # 0 is how the model sometimes says "no lead time".
+        before = params.get("minutes_before") or None
         at = str(params.get("at") or "").strip()
         repeat = str(params.get("repeat") or "").strip().lower()
         if not message:
@@ -198,10 +240,23 @@ class SetReminderTool(BaseTool):
             raise ValueError(f"repeat must be one of {', '.join(sorted(_REPEAT_DAYS))}")
         if repeat and not at:
             raise ValueError("a repeating reminder needs at")
+        written = recent_user_text()
+        if repeat and written is not None and not _REPEAT_WORDS.search(written):
+            raise _NotRepeatingError
+        if minutes is not None and written and not _DELAY_WORDS.search(written):
+            raise ValueError("the user did not say when. Ask them")
+        if before is not None and not at:
+            raise ValueError("minutes_before needs at, the time of the event")
 
         zone_name, _ = resolve_timezone(self._timezone)
         if at:
-            moment = _parse_at(at, zone_name)
+            moment = event = _parse_at(at, zone_name, lone_hour=bool(repeat))
+            if before is not None:
+                moment -= timedelta(minutes=_parse_minutes(before, "minutes_before"))
+                if repeat == "weekdays" and moment.date() != event.date():
+                    raise ValueError("minutes_before reaches into the previous day")
+                if moment <= datetime.now(timezone.utc):
+                    raise ValueError(f"{before} minutes before {at} is in the past")
         else:
             moment = datetime.now(timezone.utc) + timedelta(
                 minutes=_parse_minutes(minutes)
