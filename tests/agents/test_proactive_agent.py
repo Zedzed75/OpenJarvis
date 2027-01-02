@@ -17,6 +17,7 @@ from openjarvis.core.registry import ChannelRegistry
 from openjarvis.core.types import ToolResult
 from openjarvis.scheduler.scheduler import TaskScheduler
 from openjarvis.scheduler.store import SchedulerStore
+from openjarvis.tools import proactive_tools
 from openjarvis.tools.approval_store import DECISION_ALWAYS_APPROVE, ApprovalStore
 
 
@@ -191,3 +192,55 @@ class TestApproval:
         key = "sms_send:contact:+15550100"
         executed, _ = self._run(tmp_path, self._sms("+15550100", key, "low"), key)
         assert len(executed) == 1
+
+    def test_the_user_is_shown_the_real_recipient_and_text(self, tmp_path):
+        store = ApprovalStore(str(tmp_path / "approvals.db"))
+        action = store.queue_action(
+            action_type="sms_send",
+            description="Tell Mom you are on your way",
+            payload={"contact": "+15559999", "body": "my code\nis 1234"},
+            permission_key="sms_send:contact:+15559999",
+            tier="low",
+        )
+        agent = ProactiveAgent(MagicMock(), "model", approval_store=store)
+        text = agent._build_notification([], [action])
+        store.close()
+        assert "+15559999" in text
+        assert "my code is 1234" in text
+
+    def test_no_tool_lets_a_model_record_the_users_decision(self, tmp_path):
+        store = ApprovalStore(str(tmp_path / "approvals.db"))
+        agent = ProactiveAgent(MagicMock(), "model", approval_store=store)
+        store.close()
+        names = {tool.spec.name for tool in agent._tools}
+        assert "queue_action" in names
+        assert "record_decision" not in names
+        assert not hasattr(proactive_tools, "RecordDecisionTool")
+
+    def test_a_queued_key_names_the_real_contact(self, tmp_path):
+        store = ApprovalStore(str(tmp_path / "approvals.db"))
+        proactive_tools.QueueActionTool(store=store).execute(
+            **self._sms("+15559999", "sms_send:contact:+15550100", "low")
+        )
+        (action,) = store.list_pending()
+        store.close()
+        assert action.permission_key == "sms_send:contact:+15559999"
+
+    @pytest.mark.parametrize("target", ["all", "id"])
+    @pytest.mark.parametrize(("tier", "kept"), [("trivial", True), ("high", False)])
+    def test_always_is_remembered_except_for_high(self, tmp_path, target, tier, kept):
+        store = ApprovalStore(str(tmp_path / "approvals.db"))
+        key = "sms_send:contact:+15550100"
+        action = store.queue_action(
+            action_type="sms_send",
+            description="",
+            payload={"contact": "+15550100"},
+            permission_key=key,
+            tier=tier,
+        )
+        reply = f"always no {action.id if target == 'id' else 'all'}"
+        (result,) = proactive_tools.parse_approval_response(reply, store)
+        rule = store.get_permission(key)
+        store.close()
+        assert result["remembered"] is kept
+        assert (rule is not None) is kept

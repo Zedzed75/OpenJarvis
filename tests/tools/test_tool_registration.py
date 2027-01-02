@@ -100,7 +100,6 @@ EXPECTED_TOOLS = {
     "check_permission",
     "queue_action",
     "get_pending_actions",
-    "record_decision",
     "execute_pending_actions",
 }
 

@@ -61,7 +61,6 @@ EXPECTED_LOCAL_ACCESS_TOOLS = {
     "knowledge_sql",
     "memory_manage",
     "queue_action",
-    "record_decision",
     "repl",
     "code_interpreter_docker",
     "git_status",

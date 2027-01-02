@@ -138,17 +138,32 @@ class TestSettingAReminder:
         assert next_run(scheduler).strftime("%H:%M") == expected
 
     @pytest.mark.parametrize("said", ["Remind me Wednesday at 10", "on Monday at 9"])
-    def test_a_lone_day_is_not_a_repeat(self, reminder, scheduler, said):
+    def test_a_lone_day_is_set_once(self, reminder, scheduler, said):
         with user_text_for_tools(said):
             result = reminder.execute(
                 message="Water", at="monday 9:00", repeat="weekly"
             )
-        assert result.success is False
-        assert "without repeat" in result.content
-        assert scheduler.list_tasks() == []
+        (task,) = scheduler.list_tasks()
+        assert task.schedule_type == "once"
+        assert result.success and "one time only" in result.content
 
     @pytest.mark.parametrize(
-        "said", ["every day at 8", "tous les jours à 8h", "Mondays at 8", "daily at 8"]
+        "said",
+        [
+            "every day at 8",
+            "everyday at 8",
+            "daily at 8",
+            "Mondays at 8",
+            "once a day at 8",
+            "Monday to Friday at 8",
+            "on weekends at 8",
+            "nightly",
+            "tous les jours à 8h",
+            "tous  les\njours à 8h",
+            "tout les jours à 8h",
+            "une fois par jour",
+            "du lundi au vendredi à 8h",
+        ],
     )
     def test_words_that_ask_for_repeating(self, reminder, scheduler, said):
         with user_text_for_tools(said):
@@ -171,7 +186,19 @@ class TestSettingAReminder:
         assert scheduler.list_tasks() == []
 
     @pytest.mark.parametrize(
-        "said", ["in 5 min", "in half an hour", "dans une heure", "a bit later"]
+        "said",
+        [
+            "in 5 min",
+            "in half an hour",
+            "in sixty seconds",
+            "a bit later",
+            "at noon",
+            "tonight",
+            "dans une heure",
+            "dans quelques instants",
+            "ce soir",
+            "demain",
+        ],
     )
     def test_a_delay_the_user_gave_is_accepted(self, reminder, scheduler, said):
         with user_text_for_tools(f"Remind me {said} to buy milk"):

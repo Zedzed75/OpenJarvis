@@ -54,7 +54,11 @@ from openjarvis.tools.approval_store import (
     TIER_MEDIUM,
     ApprovalStore,
 )
-from openjarvis.tools.proactive_tools import get_store
+from openjarvis.tools.proactive_tools import (
+    describe_action,
+    get_store,
+    permission_key_for,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -120,20 +124,6 @@ Example response (use exactly this shape; substitute real ids from the digest):
 
 User context is provided below — use it to tailor decisions to their patterns.
 """
-
-
-def _permission_key(action_type: str, payload: Any, proposed: Any) -> str:
-    """Name what a saved permission covers, from the action itself.
-
-    The model's own key is not trusted for a contact: it could name an approved
-    person while the message goes to somebody else.
-    """
-    contact = payload.get("contact") if isinstance(payload, dict) else None
-    if contact:
-        return f"{action_type}:contact:{str(contact).strip()}"
-    if isinstance(proposed, str) and proposed.startswith(f"{action_type}:"):
-        return proposed
-    return f"{action_type}:default"
 
 
 def _load_md_file(path: Path) -> str:
@@ -328,7 +318,6 @@ class ProactiveAgent(ToolUsingAgent):
             ExecutePendingActionsTool,
             GetPendingActionsTool,
             QueueActionTool,
-            RecordDecisionTool,
         )
 
         proactive_tools = [
@@ -338,7 +327,6 @@ class ProactiveAgent(ToolUsingAgent):
             CheckPermissionTool(store=store),
             QueueActionTool(store=store),
             GetPendingActionsTool(store=store),
-            RecordDecisionTool(store=store),
         ]
 
         # Merge with any tools passed by the caller
@@ -460,7 +448,7 @@ class ProactiveAgent(ToolUsingAgent):
             tier = item.get("tier", TIER_MEDIUM)
             description = item.get("description", "")
             payload = item.get("payload", {})
-            permission_key = _permission_key(
+            permission_key = permission_key_for(
                 action_type, payload, item.get("permission_key")
             )
 
@@ -558,7 +546,9 @@ class ProactiveAgent(ToolUsingAgent):
                     "medium": "medium",
                     "high": "HIGH",
                 }.get(action.tier, action.tier)
-                lines.append(f"  [{action.id}] ({tier_label}) {action.description}")
+                lines.append(
+                    f"  [{action.id}] ({tier_label}) {describe_action(action)}"
+                )
             lines.append("")
             lines.append(
                 "Reply with: '{id} yes/no' to decide. "

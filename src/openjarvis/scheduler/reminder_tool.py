@@ -38,15 +38,22 @@ _CLOCK = re.compile(
 # Checked against what the user wrote: the model takes a lone day name for a weekly
 # reminder, and makes up a delay when no time was given.
 _REPEAT_WORDS = re.compile(
-    r"\b(?:every|each|daily|weekly|weekdays|always|(?:mon|tues|wednes|thurs|fri|"
-    r"satur|sun)days|chaque|tou(?:s|tes) les|quotidien\w*|hebdomadaire\w*)\b",
+    r"\b(?:every\s?(?:day)?|each|(?:dai|week|night)ly|week(?:days|ends)|always|"
+    r"recurring|repeat\w*|(?:once|twice|times)\s+an?\s+(?:day|week)|"
+    r"(?:mon|tues|wednes|thurs|fri|satur|sun)days|"
+    r"\w+day\s+(?:to|through)\s+\w+day|chaque|tou(?:s|t|tes)\s+les|"
+    r"par\s+(?:jour|semaine)|du\s+\w+di\s+au\s+\w+|quotidien\w*|journali\w*|"
+    r"hebdo\w*)\b",
     re.IGNORECASE,
 )
 _DELAY_WORDS = re.compile(
-    r"\d|\b(?:an?|one|two|three|four|five|six|seven|eight|nine|ten|fifteen|twenty|"
-    r"thirty|forty|few|half|quarter|soon|later|minutes?|hours?|une?|deux|trois|"
-    r"quatre|cinq|sept|huit|neuf|dix|quinze|vingt|trente|demi\w*|quart|bient[oô]t|"
-    r"tard|heures?)\b",
+    r"\d|\b(?:an?|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|"
+    r"\w+teen|twenty|thirty|forty|fifty|sixty|ninety|few|half|quarter|soon|shortly|"
+    r"later|sec(?:ond)?s?|min(?:ute)?s?|h(?:ou)?rs?|noon|midnight|today|tonight|"
+    r"tomorrow|morning|afternoon|evening|\w+day|une?|deux|trois|quatre|cinq|sept|"
+    r"huit|neuf|dix|onze|douze|quinze|vingt|trente|quarante|demi\w*|quart|"
+    r"bient[oô]t|tard|peu|instants?|secondes?|heures?|midi|minuit|matin|soir|"
+    r"demain|(?:lun|mar|mercre|jeu|vendre|same)di|dimanche)\b",
     re.IGNORECASE,
 )
 _MAX_MINUTES = 5 * 366 * 24 * 60
@@ -133,10 +140,6 @@ def _parse_at(
     return moment
 
 
-class _NotRepeatingError(ValueError):
-    """``repeat`` was given, but the user did not ask for it."""
-
-
 @ToolRegistry.register("set_reminder")
 class SetReminderTool(BaseTool):
     """Remind the user of something at a given time."""
@@ -206,15 +209,6 @@ class SetReminderTool(BaseTool):
     def execute(self, **params: Any) -> ToolResult:
         try:
             content = self._set(params)
-        except _NotRepeatingError:
-            return ToolResult(
-                tool_name="set_reminder",
-                content=(
-                    "Not set yet: the user did not ask for a repeating reminder. "
-                    "Call set_reminder again now, without repeat."
-                ),
-                success=False,
-            )
         except Exception as exc:
             return ToolResult(
                 tool_name="set_reminder",
@@ -241,8 +235,10 @@ class SetReminderTool(BaseTool):
         if repeat and not at:
             raise ValueError("a repeating reminder needs at")
         written = recent_user_text()
-        if repeat and written is not None and not _REPEAT_WORDS.search(written):
-            raise _NotRepeatingError
+        # Not an error: asked to try again, the model may claim success instead.
+        once = bool(repeat and written and not _REPEAT_WORDS.search(written))
+        if once:
+            repeat = ""
         if minutes is not None and written and not _DELAY_WORDS.search(written):
             raise ValueError("the user did not say when. Ask them")
         if before is not None and not at:
@@ -250,7 +246,7 @@ class SetReminderTool(BaseTool):
 
         zone_name, _ = resolve_timezone(self._timezone)
         if at:
-            moment = event = _parse_at(at, zone_name, lone_hour=bool(repeat))
+            moment = event = _parse_at(at, zone_name, lone_hour=bool(repeat or once))
             if before is not None:
                 moment -= timedelta(minutes=_parse_minutes(before, "minutes_before"))
                 if repeat == "weekdays" and moment.date() != event.date():
@@ -277,6 +273,8 @@ class SetReminderTool(BaseTool):
         first = datetime.fromisoformat(task.next_run).astimezone(local.tzinfo)
         when = f"{first:%A %Y-%m-%d %H:%M}"
         repeats = f", repeating {repeat}" if repeat else ""
+        if once:
+            repeats = ", one time only because the user did not ask to repeat it"
         return f"Reminder set for {when}{repeats}: {message} (task_id {task.id})"
 
 
